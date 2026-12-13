@@ -1,5 +1,5 @@
 #simp.py  3D SIMP topology optimiser with continuation + OC (MMA seam ready)
-# ramps penalty p and projection beta so designs converge solid-or-gone without grey fuzz.
+# handles independent multi-load cases, keep-in/keep-out regions, and 6-connected solid checks.
 
 from __future__ import annotations
 
@@ -7,16 +7,22 @@ from dataclasses import dataclass
 import time
 
 import numpy as np
+from scipy.ndimage import label
 
 from hephaestus.core.grid import VoxelGrid
 from hephaestus.core.spec import Spec
 from hephaestus.modules.structural.element import compute_gauss_stresses
-from hephaestus.modules.structural.fea import FEASolver, build_load_vector, fixed_dofs_for_face
+from hephaestus.modules.structural.fea import (
+    FEASolver,
+    PreconditionerCache,
+    build_load_vectors,
+    fixed_dofs_for_face,
+)
 from hephaestus.modules.structural.filter import DensityFilter, heaviside_project
 
 
 class OptimizationError(RuntimeError):
-    """raised when passive solid zones exceed volume budget or the design stays grey/drifted."""
+    """raised when passive constraints conflict, load disconnects, or the design stays grey."""
 
 
 @dataclass(frozen=True)
@@ -29,9 +35,27 @@ class SimpResult:
     tip_disp_mm: float
     max_solid_vm_mpa: float
     safety_factor: float
+    stiffness_efficiency: float
+    n_components: int
+    pruned_dust_voxels: int
     total_iters: int
     runtime_s: float
     r_min_mm: float
+
+
+def _project_field(
+    dens_filter: DensityFilter,
+    rho: np.ndarray,
+    beta: float,
+    eta: float,
+    passive_void: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    rho_tilde = dens_filter.apply(rho)
+    rho_phys, dproj = heaviside_project(rho_tilde, beta, eta)
+    if np.any(passive_void):
+        rho_phys[passive_void] = 0.0
+        dproj[passive_void] = 0.0
+    return rho_phys, dproj
 
 
 class OCOptimizer:
@@ -47,6 +71,7 @@ class OCOptimizer:
         eta: float,
         vol_frac: float,
         passive_solid: np.ndarray,
+        passive_void: np.ndarray,
         move_limit: float,
         damping: float,
     ) -> tuple[np.ndarray, np.ndarray]:
@@ -57,12 +82,13 @@ class OCOptimizer:
 
         lam_lo = 0.0
         lam_hi = 1e6
-        # expand upper bracket if needed so mean(rho_phys) <= vol_frac
+        phys = rho
         for _ in range(20):
             b_hi = np.maximum(neg_dc / (lam_hi * dv_safe), 1e-12)
             cand = np.clip(rho * (b_hi**damping), lo_box, hi_box)
             cand[passive_solid] = 1.0
-            phys, _ = heaviside_project(dens_filter.apply(cand), beta, eta)
+            cand[passive_void] = 0.0
+            phys, _ = _project_field(dens_filter, cand, beta, eta, passive_void)
             if float(np.mean(phys)) <= vol_frac:
                 break
             lam_hi *= 10.0
@@ -74,7 +100,8 @@ class OCOptimizer:
             b_mid = np.maximum(neg_dc / (max(lam_mid, 1e-30) * dv_safe), 1e-12)
             cand = np.clip(rho * (b_mid**damping), lo_box, hi_box)
             cand[passive_solid] = 1.0
-            phys, _ = heaviside_project(dens_filter.apply(cand), beta, eta)
+            cand[passive_void] = 0.0
+            phys, _ = _project_field(dens_filter, cand, beta, eta, passive_void)
             if float(np.mean(phys)) > vol_frac:
                 lam_lo = lam_mid
             else:
@@ -87,19 +114,35 @@ class OCOptimizer:
         return rho_new, phys_new
 
 
-def _passive_solid_mask(grid: VoxelGrid, spec: Spec) -> np.ndarray:
-    """lock clamp-face and load-node voxels solid so the optimiser can't chew off its supports."""
-    mask = np.zeros(grid.n_elem, dtype=bool)
-    mask[grid.face_elements(spec.boundary.fixed_face)] = True
+def _build_passive_masks(
+    grid: VoxelGrid, spec: Spec
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """return (passive_solid, passive_void, clamp_elems, load_elems)."""
+    clamp_elems = grid.face_elements(spec.boundary.fixed_face)
 
     load_nodes: set[int] = set()
     for lc in spec.loads:
         nodes, _ = grid.region_nodes_and_weights(lc.face, lc.region)
         load_nodes.update(int(n) for n in nodes)
+    load_elems = np.flatnonzero(np.isin(grid.elem_nodes, list(load_nodes)).any(axis=1))
 
-    touches_load = np.isin(grid.elem_nodes, list(load_nodes)).any(axis=1)
-    mask[touches_load] = True
-    return mask
+    passive_solid = np.zeros(grid.n_elem, dtype=bool)
+    passive_solid[clamp_elems] = True
+    passive_solid[load_elems] = True
+    for prim in spec.keep_in:
+        passive_solid |= grid.region_elements(prim)
+
+    passive_void = np.zeros(grid.n_elem, dtype=bool)
+    for prim in spec.keep_out:
+        passive_void |= grid.region_elements(prim)
+
+    overlap = passive_solid & passive_void
+    if np.any(overlap):
+        raise OptimizationError(
+            f"{int(np.sum(overlap))} voxels are marked both keep_in/support and keep_out"
+        )
+
+    return passive_solid, passive_void, clamp_elems, load_elems
 
 
 def discreteness_mnd(rho_phys: np.ndarray) -> float:
@@ -107,41 +150,87 @@ def discreteness_mnd(rho_phys: np.ndarray) -> float:
     return float(100.0 * np.mean(4.0 * rho_phys * (1.0 - rho_phys)))
 
 
+def _check_connectivity_and_prune(
+    rho_phys: np.ndarray,
+    grid: VoxelGrid,
+    clamp_elems: np.ndarray,
+    load_elems: np.ndarray,
+) -> tuple[np.ndarray, int, int]:
+    """verify load path reaches the clamp in 6-connected solid voxels; prune tiny dust."""
+    solid = rho_phys >= 0.5
+    solid_3d = np.reshape(solid, (grid.nx, grid.ny, grid.nz), order="F")
+    labeled_3d, n_comp = label(solid_3d)
+    labeled = labeled_3d.reshape(-1, order="F")
+
+    clamp_labels = {int(lbl) for lbl in labeled[clamp_elems] if lbl > 0}
+    if not clamp_labels:
+        raise OptimizationError("zero solid voxels on clamped face — structure detached")
+
+    load_labels = {int(lbl) for lbl in labeled[load_elems]}
+    if 0 in load_labels or not load_labels.issubset(clamp_labels):
+        raise OptimizationError(
+            "load application region is disconnected from clamped face in solid topology"
+        )
+
+    detached = (labeled > 0) & (~np.isin(labeled, list(clamp_labels)))
+    n_detached = int(np.sum(detached))
+    n_solid = int(np.sum(solid))
+    detached_frac = n_detached / max(n_solid, 1)
+    if detached_frac >= 0.005:
+        raise OptimizationError(
+            f"{n_detached} solid voxels ({detached_frac * 100:.2f}%) disconnected from main load path"
+        )
+
+    if n_detached > 0:
+        rho_phys = rho_phys.copy()
+        rho_phys[detached] = 0.0
+    return rho_phys, int(n_comp), n_detached
+
+
 def run_simp(
     spec: Spec,
     optimizer: OCOptimizer | None = None,
     eta: float = 0.5,
 ) -> SimpResult:
-    """run ramped 3D SIMP topology optimisation and verify final solid design."""
+    """run ramped 3D SIMP topology optimisation with independent multi-load cases."""
     t0 = time.perf_counter()
     ds = spec.design_space
     opt_cfg = spec.optimize
     grid = VoxelGrid(ds.nx, ds.ny, ds.nz, ds.voxel_mm)
     fea = FEASolver(grid, spec.material.nu)
     fixed_dofs = fixed_dofs_for_face(grid, spec.boundary.fixed_face)
-    f = build_load_vector(grid, spec.loads)
+
+    load_pairs = build_load_vectors(grid, spec.loads)
+    load_vectors = [fk for _, fk in load_pairs]
+    load_weights = [lc.weight for lc in spec.loads]
 
     dens_filter = DensityFilter(grid, opt_cfg.min_thickness_mm)
-    passive_solid = _passive_solid_mask(grid, spec)
+    passive_solid, passive_void, clamp_elems, load_elems = _build_passive_masks(grid, spec)
     passive_vf = float(np.mean(passive_solid))
+    void_vf = float(np.mean(passive_void))
     if passive_vf >= opt_cfg.volume_fraction:
         raise OptimizationError(
-            f"passive clamp+load voxels alone use {passive_vf:.3f} >= target volume_fraction "
+            f"passive solid voxels use {passive_vf:.3f} >= target volume_fraction "
+            f"{opt_cfg.volume_fraction:.3f}"
+        )
+    if 1.0 - void_vf <= opt_cfg.volume_fraction:
+        raise OptimizationError(
+            f"keep_out voids leave only {1.0 - void_vf:.3f} <= target volume_fraction "
             f"{opt_cfg.volume_fraction:.3f}"
         )
 
     E0 = spec.material.E_mpa
     E_min = 1e-9 * E0
 
-    # start from uniform feasible density (passive solid locked to 1.0)
+    # baseline compliance of the full design domain (respecting keep_out voids)
+    E_full = np.where(passive_void, E_min, E0)
+    full_results = fea.solve_many(E_full, load_vectors, fixed_dofs, solver="auto")
+    initial_compliance = float(sum(w * r.compliance for w, r in zip(load_weights, full_results)))
+
     rho = np.full(grid.n_elem, opt_cfg.volume_fraction, dtype=np.float64)
     rho[passive_solid] = 1.0
+    rho[passive_void] = 0.0
 
-    # baseline compliance of the starting solid-ish uniform guess vs full solid domain
-    full_res = fea.solve(np.full(grid.n_elem, E0, dtype=np.float64), f, fixed_dofs, solver="auto")
-    initial_compliance = full_res.compliance
-
-    # continuation schedule: ramp penalty p at beta0 first, then ramp projection beta at final p
     beta0 = opt_cfg.beta_schedule[0]
     p_final = opt_cfg.penalty_schedule[-1]
     stages: list[tuple[float, float]] = [(float(p), float(beta0)) for p in opt_cfg.penalty_schedule]
@@ -149,28 +238,44 @@ def run_simp(
         stages.append((float(p_final), float(b)))
 
     oc = OCOptimizer() if optimizer is None else optimizer
-    u_prev: np.ndarray | None = None
+    precond_cache = PreconditionerCache()
+    u_prev_list: list[np.ndarray] | None = None
     total_iters = 0
     dv_drho_phys = np.full(grid.n_elem, 1.0 / grid.n_elem, dtype=np.float64)
-
-    rho_tilde = dens_filter.apply(rho)
-    rho_phys, dproj = heaviside_project(rho_tilde, beta0, eta)
+    dv_drho_phys[passive_void] = 0.0
 
     for p, beta in stages:
-        # tighten move limit + damping gently as beta sharpens so OC doesn't thrash
         eff_move = min(opt_cfg.move_limit, 0.2 / max(1.0, float(np.sqrt(beta / 4.0))))
         damping = 0.5 if beta < 8.0 else 0.35
+        precond_cache.reset()
+        c_prev: float | None = None
+        last_change = 1.0
 
         for stage_it in range(1, opt_cfg.max_iters_per_stage + 1):
             total_iters += 1
-            rho_tilde = dens_filter.apply(rho)
-            rho_phys, dproj = heaviside_project(rho_tilde, beta, eta)
+            rho_phys, dproj = _project_field(dens_filter, rho, beta, eta, passive_void)
 
             E_elem = E_min + (rho_phys**p) * (E0 - E_min)
-            res = fea.solve(E_elem, f, fixed_dofs, solver="auto", u0=u_prev)
-            u_prev = res.u
+            if last_change >= 0.04:
+                precond_cache.reset()
 
-            dc_drho_phys = -p * (rho_phys ** (p - 1.0)) * (E0 - E_min) * res.elem_ce
+            results = fea.solve_many(
+                E_elem=E_elem,
+                load_vectors=load_vectors,
+                fixed_dofs=fixed_dofs,
+                solver="auto",
+                u0_list=u_prev_list,
+                rtol=1e-6,
+                precond_cache=precond_cache,
+            )
+            u_prev_list = [r.u for r in results]
+
+            c = float(sum(w * r.compliance for w, r in zip(load_weights, results)))
+            weighted_ce = np.zeros(grid.n_elem, dtype=np.float64)
+            for w, r in zip(load_weights, results):
+                weighted_ce += w * r.elem_ce
+
+            dc_drho_phys = -p * (rho_phys ** (p - 1.0)) * (E0 - E_min) * weighted_ce
             dc_drho = dens_filter.chain_rule(dproj, dc_drho_phys)
             dv_drho = dens_filter.chain_rule(dproj, dv_drho_phys)
 
@@ -183,21 +288,33 @@ def run_simp(
                 eta=eta,
                 vol_frac=opt_cfg.volume_fraction,
                 passive_solid=passive_solid,
+                passive_void=passive_void,
                 move_limit=eff_move,
                 damping=damping,
             )
 
-            change = float(np.max(np.abs(rho_next - rho)))
+            last_change = float(np.max(np.abs(rho_next - rho)))
             rho = rho_next
-            if stage_it >= 6 and change < opt_cfg.tol:
+
+            rel_c_change = abs(c - c_prev) / max(c, 1e-30) if c_prev is not None else 1.0
+            c_prev = c
+            if (stage_it >= 6 and last_change < opt_cfg.tol) or (
+                stage_it >= 10 and rel_c_change < 2e-4 and last_change < 0.04
+            ):
                 break
 
-    # final clean FEA solve on converged physical densities
     p_end = float(opt_cfg.penalty_schedule[-1])
     beta_end = float(opt_cfg.beta_schedule[-1])
-    rho_phys, _ = heaviside_project(dens_filter.apply(rho), beta_end, eta)
+    rho_phys, _ = _project_field(dens_filter, rho, beta_end, eta, passive_void)
+    rho_phys, n_comp, pruned_dust = _check_connectivity_and_prune(
+        rho_phys, grid, clamp_elems, load_elems
+    )
+
     E_final = E_min + (rho_phys**p_end) * (E0 - E_min)
-    final_res = fea.solve(E_final, f, fixed_dofs, solver="auto", u0=u_prev)
+    final_results = fea.solve_many(
+        E_final, load_vectors, fixed_dofs, solver="auto", u0_list=u_prev_list, rtol=1e-7
+    )
+    final_compliance = float(sum(w * r.compliance for w, r in zip(load_weights, final_results)))
 
     vf_actual = float(np.mean(rho_phys))
     m_nd = discreteness_mnd(rho_phys)
@@ -211,26 +328,39 @@ def run_simp(
             f"design stayed grey (M_nd = {m_nd:.2f}% > 5.0%) — bump beta_schedule or max_iters"
         )
 
-    tip_face = spec.loads[0].face
-    tip_nodes = grid.face_nodes(tip_face)
-    f_total = np.sum([lc.force_n for lc in spec.loads], axis=0)
-    axis = int(np.argmax(np.abs(f_total)))
-    tip_disp = float(np.mean(final_res.u[3 * tip_nodes + axis]))
-
-    _, _, gp_vm = compute_gauss_stresses(grid, final_res.u, E_final, spec.material.nu)
+    # worst-case tip displacement (along each load's primary axis) and worst-case solid vM
+    worst_disp_abs = 0.0
+    worst_disp_signed = 0.0
+    max_solid_vm = 0.0
     solid_mask = rho_phys >= 0.5
-    max_solid_vm = float(np.max(gp_vm[solid_mask])) if np.any(solid_mask) else 0.0
+
+    for (lc, _), res in zip(load_pairs, final_results):
+        tip_nodes = grid.face_nodes(lc.face)
+        axis = int(np.argmax(np.abs(lc.force_n)))
+        disp = float(np.mean(res.u[3 * tip_nodes + axis]))
+        if abs(disp) >= worst_disp_abs:
+            worst_disp_abs = abs(disp)
+            worst_disp_signed = disp
+
+        _, _, gp_vm = compute_gauss_stresses(grid, res.u, E_final, spec.material.nu)
+        if np.any(solid_mask):
+            max_solid_vm = max(max_solid_vm, float(np.max(gp_vm[solid_mask])))
+
     sf = spec.material.yield_mpa / max_solid_vm if max_solid_vm > 0.0 else float("inf")
+    eff = (initial_compliance / final_compliance) / vf_actual
 
     return SimpResult(
         rho_phys=rho_phys,
         initial_compliance=initial_compliance,
-        final_compliance=final_res.compliance,
+        final_compliance=final_compliance,
         volume_fraction=vf_actual,
         greyness_mnd_pct=m_nd,
-        tip_disp_mm=tip_disp,
+        tip_disp_mm=worst_disp_signed,
         max_solid_vm_mpa=max_solid_vm,
         safety_factor=sf,
+        stiffness_efficiency=eff,
+        n_components=n_comp,
+        pruned_dust_voxels=pruned_dust,
         total_iters=total_iters,
         runtime_s=time.perf_counter() - t0,
         r_min_mm=dens_filter.r_min_mm,

@@ -17,6 +17,11 @@ from hephaestus.modules.structural.calculix import CalculiXError
 from hephaestus.modules.structural.fea import SolverError
 from hephaestus.modules.structural.gate import GateReport, ValidationGateError, run_validation_gate
 from hephaestus.modules.structural.simp import OptimizationError, SimpResult, run_simp
+from hephaestus.modules.structural.verify import (
+    PostVerifyError,
+    PostVerifyReport,
+    verify_optimized_with_calculix,
+)
 
 
 def _print_gate_card(report: GateReport, spec_name: str) -> None:
@@ -64,9 +69,28 @@ def _print_simp_card(res: SimpResult, spec_name: str, material_name: str) -> Non
             ("greyness", f"{res.greyness_mnd_pct:.2f}%  (gate <= 5.0%)"),
             ("filter r", f"{res.r_min_mm:.2f} mm"),
             ("comp c", f"{res.initial_compliance:.2f} (full) -> {res.final_compliance:.2f} N*mm ({ratio:.2f}x)"),
+            ("eff/gram", f"{res.stiffness_efficiency:.2f}x vs solid block"),
+            ("topo", f"components={res.n_components}, pruned_dust={res.pruned_dust_voxels}"),
             ("tip disp", f"{res.tip_disp_mm:.6f} mm"),
             ("peak vM", f"{res.max_solid_vm_mpa:.2f} MPa  (SF {res.safety_factor:.2f}x)"),
             ("iters", f"{res.total_iters} ({res.runtime_s:.2f}s)"),
+        ],
+    )
+
+
+def _print_verify_card(ver: PostVerifyReport, spec_name: str) -> None:
+    print_card(
+        tag="PASS",
+        title=f"solid-only verify ({spec_name})",
+        tldr=(
+            f"CalculiX on {ver.n_solid_elems} pure-solid C3D8 elems matches SIMP within "
+            f"{ver.disp_gap_pct:.2f}% (zero void glue)"
+        ),
+        fields=[
+            ("heph tip", f"{ver.heph_tip_disp_mm:.6f} mm (with 1e-9 voids)"),
+            ("ccx  tip", f"{ver.ccx_tip_disp_mm:.6f} mm (pure solid, {ver.ccx_runtime_s:.2f}s)"),
+            ("disp gap", f"{ver.disp_gap_pct:.2f}%  (gate <= 10.0%)"),
+            ("ccx  vM", f"{ver.ccx_max_vm_mpa:.2f} MPa  (SF {ver.ccx_safety_factor:.2f}x)"),
         ],
     )
 
@@ -100,6 +124,11 @@ def _cmd_run(args: argparse.Namespace) -> int:
     simp_res = run_simp(spec)
     ds = spec.design_space
     grid = VoxelGrid(ds.nx, ds.ny, ds.nz, ds.voxel_mm)
+
+    ver_report = None
+    if not args.skip_verify:
+        ver_report = verify_optimized_with_calculix(spec, grid, simp_res)
+
     stl_audit = export_watertight_stl(
         rho_phys=simp_res.rho_phys,
         grid=grid,
@@ -113,11 +142,14 @@ def _cmd_run(args: argparse.Namespace) -> int:
         payload = {
             "gate": None if gate_report is None else asdict(gate_report),
             "simp": {k: v for k, v in asdict(simp_res).items() if k != "rho_phys"},
+            "verify": None if ver_report is None else asdict(ver_report),
             "stl": stl_dict,
         }
         emit_json(payload)
     else:
         _print_simp_card(simp_res, spec.name, spec.material.name)
+        if ver_report is not None:
+            _print_verify_card(ver_report, spec.name)
         _print_stl_card(stl_audit, spec.name)
     return 0
 
@@ -137,7 +169,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_run = sub.add_parser("run", help="validate physics, run SIMP topopt, export watertight STL")
     p_run.add_argument("spec", help="path to TOML spec file")
-    p_run.add_argument("--skip-gate", action="store_true", help="skip CalculiX gate (debug only)")
+    p_run.add_argument("--skip-gate", action="store_true", help="skip pre-opt CalculiX gate (debug only)")
+    p_run.add_argument("--skip-verify", action="store_true", help="skip post-opt solid-only CalculiX check")
     p_run.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     p_run.set_defaults(func=_cmd_run)
 
@@ -155,6 +188,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         SolverError,
         ValidationGateError,
         OptimizationError,
+        PostVerifyError,
         MeshAuditError,
         ValueError,
     ) as exc:

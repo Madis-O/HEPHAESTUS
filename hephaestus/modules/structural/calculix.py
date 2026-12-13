@@ -29,6 +29,14 @@ class CalculiXResult:
     runtime_s: float
 
 
+@dataclass(frozen=True)
+class SubsetCCXResult:
+    tip_disp: np.ndarray        # (len(active_tip_nodes), 3)
+    max_vm_mpa: float
+    n_active_elems: int
+    runtime_s: float
+
+
 def find_ccx() -> Path:
     """locate the headless CalculiX binary (ccx or versioned ccx_2.xx) or fail loud."""
     for name in ("ccx", "ccx_2.23", "ccx_2.22", "ccx_2.21"):
@@ -132,7 +140,7 @@ def _parse_floats(line: str) -> list[float]:
 
 
 def parse_dat(
-    dat_path: Path, n_elem: int, tip_nodes_0: np.ndarray
+    dat_path: Path, n_elem: int, tip_nodes_0: np.ndarray, require_coords: bool = True
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """parse NTIP displacements, EALL Gauss stresses, and EALL Gauss coords from job.dat."""
     if not dat_path.is_file():
@@ -187,7 +195,7 @@ def parse_dat(
     if np.any(np.isnan(gp_stress)):
         missing = int(np.sum(np.isnan(gp_stress[:, :, 0])))
         raise CalculiXError(f"missing {missing} Gauss stress rows in {dat_path.name}")
-    if np.any(np.isnan(gp_coords)):
+    if require_coords and np.any(np.isnan(gp_coords)):
         missing = int(np.sum(np.isnan(gp_coords[:, :, 0])))
         raise CalculiXError(f"missing {missing} Gauss coordinate rows in {dat_path.name}")
 
@@ -235,5 +243,113 @@ def run_ccx(
         gp_coords=gp_coords,
         gp_stress=gp_stress,
         gp_vm=von_mises(gp_stress),
+        runtime_s=dt,
+    )
+
+
+def run_ccx_subset(
+    grid: VoxelGrid,
+    active_elem_mask: np.ndarray,
+    E_mpa: float,
+    nu: float,
+    fixed_face: str,
+    f_global: np.ndarray,
+    tip_face: str,
+) -> SubsetCCXResult:
+    """run CalculiX on ONLY the active solid voxels (zero 1e-9 void elements) as a true physics audit."""
+    from hephaestus.modules.structural.element import von_mises
+
+    ccx_bin = find_ccx()
+    active_elems = np.flatnonzero(active_elem_mask)
+    if len(active_elems) == 0:
+        raise CalculiXError("cannot verify empty active element mask in CalculiX")
+
+    sub_elem_nodes_orig = grid.elem_nodes[active_elems]
+    active_nodes = np.unique(sub_elem_nodes_orig)
+    remap = np.full(grid.n_nodes, -1, dtype=np.int64)
+    remap[active_nodes] = np.arange(len(active_nodes), dtype=np.int64)
+
+    fixed_orig = grid.face_nodes(fixed_face)
+    fixed_sub = remap[fixed_orig[remap[fixed_orig] >= 0]]
+    if len(fixed_sub) == 0:
+        raise CalculiXError("no active solid nodes on fixed_face for CalculiX verify")
+
+    tip_orig = grid.face_nodes(tip_face)
+    tip_sub = remap[tip_orig[remap[tip_orig] >= 0]]
+    if len(tip_sub) == 0:
+        raise CalculiXError("no active solid nodes on tip_face for CalculiX verify")
+
+    nz_dofs = np.flatnonzero(np.abs(f_global) > 0.0)
+    if len(nz_dofs) == 0:
+        raise CalculiXError("zero load DOFs passed to CalculiX subset verify")
+    load_orig_nodes = np.unique(nz_dofs // 3)
+    if np.any(remap[load_orig_nodes] < 0):
+        raise CalculiXError("some loaded nodes were eroded out of active solid mesh")
+
+    lines: list[str] = [
+        "*HEADING",
+        "HEPHAESTUS solid-only post-opt verification (C3D8)",
+        "*NODE",
+    ]
+    coords = grid.node_coords[active_nodes]
+    for sub_nid0, (x, y, z) in enumerate(coords):
+        lines.append(f"{sub_nid0 + 1}, {x:.12g}, {y:.12g}, {z:.12g}")
+
+    lines.append("*ELEMENT, TYPE=C3D8, ELSET=EALL")
+    sub_enodes1 = remap[sub_elem_nodes_orig] + 1
+    for eid0 in range(len(active_elems)):
+        n = sub_enodes1[eid0]
+        lines.append(
+            f"{eid0 + 1}, {n[0]}, {n[1]}, {n[2]}, {n[3]}, {n[4]}, {n[5]}, {n[6]}, {n[7]}"
+        )
+
+    lines.append("*NSET, NSET=NFIX")
+    _write_id_set(lines, fixed_sub + 1)
+    lines.append("*NSET, NSET=NTIP")
+    _write_id_set(lines, tip_sub + 1)
+    lines.extend(
+        [
+            "*MATERIAL, NAME=MAT",
+            "*ELASTIC",
+            f"{E_mpa:.12g}, {nu:.12g}",
+            "*SOLID SECTION, ELSET=EALL, MATERIAL=MAT",
+            "*BOUNDARY",
+            "NFIX, 1, 3, 0.0",
+            "*STEP",
+            "*STATIC",
+            "*CLOAD",
+        ]
+    )
+    for dof in nz_dofs:
+        sub_nid1 = int(remap[dof // 3]) + 1
+        comp = int(dof % 3) + 1
+        lines.append(f"{sub_nid1}, {comp}, {f_global[dof]:.12g}")
+
+    lines.extend(["*NODE PRINT, NSET=NTIP", "U", "*EL PRINT, ELSET=EALL", "S", "*END STEP", ""])
+
+    t0 = time.perf_counter()
+    with tempfile.TemporaryDirectory(prefix="heph_verify_") as tmp:
+        tmp_dir = Path(tmp)
+        job = "verify_job"
+        (tmp_dir / f"{job}.inp").write_text("\n".join(lines), encoding="utf-8")
+        proc = subprocess.run(
+            [str(ccx_bin), "-i", job],
+            cwd=tmp_dir,
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        if proc.returncode != 0:
+            tail = (proc.stdout + "\n" + proc.stderr)[-1200:]
+            raise CalculiXError(f"solid-only ccx exited with code {proc.returncode}:\n{tail}")
+        tip_disp, _, gp_stress = parse_dat(
+            tmp_dir / f"{job}.dat", len(active_elems), tip_sub, require_coords=False
+        )
+
+    dt = time.perf_counter() - t0
+    return SubsetCCXResult(
+        tip_disp=tip_disp,
+        max_vm_mpa=float(np.max(von_mises(gp_stress))),
+        n_active_elems=len(active_elems),
         runtime_s=dt,
     )

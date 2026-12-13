@@ -46,6 +46,19 @@ class LoadCase:
     face: str
     region: str
     force_n: tuple[float, float, float]
+    weight: float = 1.0
+
+
+@dataclass(frozen=True)
+class RegionPrimitive:
+    name: str
+    shape: str  # "box" | "cylinder"
+    min_mm: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    max_mm: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    center_mm: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    axis: str = "z"
+    radius_mm: float = 0.0
+    length_mm: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -75,6 +88,63 @@ class Spec:
     optimize: OptimizeConfig
     export: ExportConfig
     source_path: Path
+    keep_in: tuple[RegionPrimitive, ...] = ()
+    keep_out: tuple[RegionPrimitive, ...] = ()
+
+
+def _vec3(val: object, label: str) -> tuple[float, float, float]:
+    if not isinstance(val, list) or len(val) != 3:
+        raise SpecError(f"{label} must be a 3-element [x, y, z] list")
+    out: list[float] = []
+    for x in val:
+        if isinstance(x, bool) or not isinstance(x, (int, float)):
+            raise SpecError(f"{label} entries must be numbers, got {val!r}")
+        fx = float(x)
+        if not math.isfinite(fx):
+            raise SpecError(f"{label} contains non-finite value: {val!r}")
+        out.append(fx)
+    return (out[0], out[1], out[2])
+
+
+def _parse_regions(raw: dict, key: str) -> tuple[RegionPrimitive, ...]:
+    items = raw.get(key)
+    if items is None:
+        return ()
+    if not isinstance(items, list):
+        raise SpecError(f"[[{key}]] must be an array of tables")
+    out: list[RegionPrimitive] = []
+    for i, item in enumerate(items):
+        if not isinstance(item, dict):
+            raise SpecError(f"{key}[{i}] must be a table")
+        rname = str(item.get("name", f"{key}_{i}")).strip() or f"{key}_{i}"
+        shape = str(item.get("shape", "")).strip()
+        if shape == "box":
+            pmin = _vec3(item.get("min_mm"), f"{key}[{i}].min_mm")
+            pmax = _vec3(item.get("max_mm"), f"{key}[{i}].max_mm")
+            for a, lo, hi in zip(("x", "y", "z"), pmin, pmax):
+                if lo >= hi:
+                    raise SpecError(f"{key}[{i}] box min_mm.{a} ({lo}) must be < max_mm.{a} ({hi})")
+            out.append(RegionPrimitive(name=rname, shape="box", min_mm=pmin, max_mm=pmax))
+        elif shape == "cylinder":
+            center = _vec3(item.get("center_mm"), f"{key}[{i}].center_mm")
+            axis = str(item.get("axis", "")).strip()
+            if axis not in ("x", "y", "z"):
+                raise SpecError(f"{key}[{i}].axis must be 'x', 'y', or 'z', got {axis!r}")
+            radius = _pos_float(item.get("radius_mm"), f"{key}[{i}].radius_mm")
+            length = _pos_float(item.get("length_mm"), f"{key}[{i}].length_mm")
+            out.append(
+                RegionPrimitive(
+                    name=rname,
+                    shape="cylinder",
+                    center_mm=center,
+                    axis=axis,
+                    radius_mm=radius,
+                    length_mm=length,
+                )
+            )
+        else:
+            raise SpecError(f"{key}[{i}].shape must be 'box' or 'cylinder', got {shape!r}")
+    return tuple(out)
 
 
 def _pos_float(val: object, label: str) -> float:
@@ -185,7 +255,8 @@ def load_spec(path: str | Path) -> Spec:
             raise SpecError(f"loads[{i}].force_n contains non-finite values: {fvec!r}")
         if (fx * fx + fy * fy + fz * fz) == 0.0:
             raise SpecError(f"loads[{i}].force_n cannot be [0, 0, 0]")
-        loads.append(LoadCase(name=lname, face=face, region=region, force_n=(fx, fy, fz)))
+        weight = _pos_float(item.get("weight", 1.0), f"loads[{i}].weight")
+        loads.append(LoadCase(name=lname, face=face, region=region, force_n=(fx, fy, fz), weight=weight))
 
     opt_raw = _require_section(raw, "optimize")
     vf = _pos_float(opt_raw.get("volume_fraction"), "optimize.volume_fraction")
@@ -235,6 +306,9 @@ def load_spec(path: str | Path) -> Spec:
     )
     export = ExportConfig(stl_path=Path(stl_str), max_volume_drift_pct=max_drift)
 
+    keep_in = _parse_regions(raw, "keep_in")
+    keep_out = _parse_regions(raw, "keep_out")
+
     return Spec(
         name=name,
         design_space=design_space,
@@ -244,4 +318,6 @@ def load_spec(path: str | Path) -> Spec:
         optimize=optimize,
         export=export,
         source_path=p,
+        keep_in=keep_in,
+        keep_out=keep_out,
     )

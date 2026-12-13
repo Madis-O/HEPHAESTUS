@@ -3,7 +3,12 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import numpy as np
+
+if TYPE_CHECKING:
+    from hephaestus.core.spec import RegionPrimitive
 
 
 class VoxelGrid:
@@ -162,3 +167,19 @@ class VoxelGrid:
         if len(nodes) == 0:
             raise ValueError(f"no nodes selected for face={face!r}, region={region!r}")
         return nodes, weights / np.sum(weights)
+
+    def region_elements(self, prim: RegionPrimitive) -> np.ndarray:
+        """return boolean mask (n_elem,) of elements whose centers lie inside a box or cylinder."""
+        c = self.elem_centers
+        if prim.shape == "box":
+            lo = np.asarray(prim.min_mm, dtype=np.float64)
+            hi = np.asarray(prim.max_mm, dtype=np.float64)
+            return np.all((c >= lo) & (c <= hi), axis=1)
+        if prim.shape == "cylinder":
+            ax = {"x": 0, "y": 1, "z": 2}[prim.axis]
+            other = [i for i in range(3) if i != ax]
+            ctr = np.asarray(prim.center_mm, dtype=np.float64)
+            d_axial = np.abs(c[:, ax] - ctr[ax])
+            d_rad2 = (c[:, other[0]] - ctr[other[0]]) ** 2 + (c[:, other[1]] - ctr[other[1]]) ** 2
+            return (d_axial <= 0.5 * prim.length_mm) & (d_rad2 <= prim.radius_mm**2)
+        raise ValueError(f"unknown region shape {prim.shape!r}")
