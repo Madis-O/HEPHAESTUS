@@ -375,8 +375,8 @@ def reinforce_solid_hotspots(
 
     if mode == "add":
         assert allowable is not None
-        # leave a 3% buffer under allowable so both SIMP and solid-only ccx clear target SF
-        target_vm = allowable * 0.97
+        # leave a 6% buffer under allowable so both SIMP grey boundaries and solid-only ccx clear target SF
+        target_vm = allowable * 0.94
         peak_vm = init_global_vm
         if peak_vm <= target_vm:
             target_met = True

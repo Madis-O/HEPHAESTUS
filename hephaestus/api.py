@@ -201,7 +201,7 @@ def _render_preset_toml(
         f'[[keep_in]]\nname = "hip_clevis"\nshape = "box"\nmin_mm = [0.0, 8.0, 0.0]\nmax_mm = [12.0, 32.0, 16.0]\n\n'
         f'[[keep_in]]\nname = "knee_clevis"\nshape = "box"\nmin_mm = [148.0, 8.0, 0.0]\nmax_mm = [160.0, 32.0, 16.0]\n\n'
         f'[optimize]\noptimizer = "mma"\nobjective = "min_mass"\ntarget_safety_factor = {sf}\n'
-        f"min_thickness_mm = 8.0\nstress_p_norm = 8.0\nstress_q_relax = 0.5\nreinforce_max_rounds = 25\n"
+        f"min_thickness_mm = 8.0\nstress_p_norm = 8.0\nstress_q_relax = 0.5\nreinforce_max_rounds = 40\n"
         f"penalty_schedule = [1.0, 2.0, 3.0]\nbeta_schedule = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0]\n"
         f'max_iters_per_stage = 35\nmove_limit = 0.2\ntol = 0.01\nsymmetry = ["z"]\n\n'
         f'[export]\nstl_path = "{stl_out}"\nmax_volume_drift_pct = 2.0\n'
