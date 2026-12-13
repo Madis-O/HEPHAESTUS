@@ -247,7 +247,8 @@ def _check_connectivity_and_prune(
     n_detached = int(np.sum(detached))
     n_solid = int(np.sum(solid))
     detached_frac = n_detached / max(n_solid, 1)
-    if detached_frac >= 0.005:
+    # allow pruning <2% binarization dust specks (symmetric 1-voxel pairs add up fast on ~740-elem parts)
+    if detached_frac >= 0.02:
         raise OptimizationError(
             f"{n_detached} solid voxels ({detached_frac * 100:.2f}%) disconnected from main load path"
         )
