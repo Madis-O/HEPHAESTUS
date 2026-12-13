@@ -22,3 +22,7 @@ build/
 
 # macOS
 .DS_Store
+
+# generated geometry outputs
+out/
+*.stl

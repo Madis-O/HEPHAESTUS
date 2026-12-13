@@ -10,7 +10,9 @@ from typing import Sequence
 
 from hephaestus import __version__
 from hephaestus.core.card import emit_json, print_card
+from hephaestus.core.grid import VoxelGrid
 from hephaestus.core.spec import SpecError, load_spec
+from hephaestus.core.stl import MeshAuditError, STLAudit, export_watertight_stl
 from hephaestus.modules.structural.calculix import CalculiXError
 from hephaestus.modules.structural.fea import SolverError
 from hephaestus.modules.structural.gate import GateReport, ValidationGateError, run_validation_gate
@@ -69,6 +71,24 @@ def _print_simp_card(res: SimpResult, spec_name: str, material_name: str) -> Non
     )
 
 
+def _print_stl_card(audit: STLAudit, spec_name: str) -> None:
+    print_card(
+        tag="DONE",
+        title=f"stl export ({spec_name})",
+        tldr=(
+            f"watertight binary STL ({audit.n_faces} tris, "
+            f"0 leaks, {audit.volume_drift_pct:.3f}% vol drift)"
+        ),
+        fields=[
+            ("mesh", f"{audit.n_verts} verts / {audit.n_faces} tris"),
+            ("leaks", f"boundary={audit.boundary_edges}, non_manifold={audit.non_manifold_edges}, flipped={audit.flipped_edges}"),
+            ("iso tau", f"{audit.iso_level:.4f}"),
+            ("volume", f"{audit.mesh_volume_mm3:.2f} mm^3 vs {audit.voxel_volume_mm3:.2f} mm^3 voxel ({audit.volume_drift_pct:.3f}% drift)"),
+            ("out", str(audit.stl_path)),
+        ],
+    )
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
     spec = load_spec(args.spec)
     gate_report = None
@@ -78,14 +98,27 @@ def _cmd_run(args: argparse.Namespace) -> int:
             _print_gate_card(gate_report, spec.name)
 
     simp_res = run_simp(spec)
+    ds = spec.design_space
+    grid = VoxelGrid(ds.nx, ds.ny, ds.nz, ds.voxel_mm)
+    stl_audit = export_watertight_stl(
+        rho_phys=simp_res.rho_phys,
+        grid=grid,
+        stl_path=spec.export.stl_path,
+        max_volume_drift_pct=spec.export.max_volume_drift_pct,
+    )
+
     if args.json:
+        stl_dict = asdict(stl_audit)
+        stl_dict["stl_path"] = str(stl_audit.stl_path)
         payload = {
             "gate": None if gate_report is None else asdict(gate_report),
             "simp": {k: v for k, v in asdict(simp_res).items() if k != "rho_phys"},
+            "stl": stl_dict,
         }
         emit_json(payload)
     else:
         _print_simp_card(simp_res, spec.name, spec.material.name)
+        _print_stl_card(stl_audit, spec.name)
     return 0
 
 
@@ -116,7 +149,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.func(args))
-    except (SpecError, CalculiXError, SolverError, ValidationGateError, OptimizationError, ValueError) as exc:
+    except (
+        SpecError,
+        CalculiXError,
+        SolverError,
+        ValidationGateError,
+        OptimizationError,
+        MeshAuditError,
+        ValueError,
+    ) as exc:
         print_card(
             tag="FAIL",
             title="hephaestus aborted",
