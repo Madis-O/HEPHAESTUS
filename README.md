@@ -4,48 +4,31 @@ open-source generative engineering engine built from scratch in python (hot loop
 
 same ethic as [CVEngine](https://github.com/Madis-O/CVEngine): build it, torture test it, find where it snaps, fix right there, repeat. honest numbers against real tools (CalculiX, Fusion, Noyron), zero spin.
 
-## v0.1 — cantilever beam end-to-end
+## benchmarks (Apple M1 8GB, CalculiX 2.23)
 
-nothing optimises until the physics solver proves itself against CalculiX (`C3D8`) and beam theory (`P*L^3 / (3*E*I)`). any miss fails loud.
+nothing optimises until the physics solver proves itself against CalculiX (`C3D8`) and Euler-Bernoulli beam theory (`20x2x2:10.67% -> 40x4x4:2.48% -> 60x6x6:0.79% -> 80x8x8:0.19%`). after SIMP finishes, HEPHAESTUS strips out all `1e-9` void elements and hands the raw solid skeleton straight back to CalculiX — so void glue can't fake stiffness.
 
-```text
-[PASS] physics gate (cantilever-v01)
-tl;dr     C3D8 matches CalculiX within 0.0000% disp / 0.0000% vM; beam theory converges cleanly
-heph tip  -0.082942 mm (0.124s)
-ccx  tip  -0.082942 mm (0.289s)
-disp err  0.0000%  (gate <= 2.0%)
-vm   err  0.0000% rel / 0.0000% peak-norm (1000 interior elems, gate <= 5.0%)
-amg  gap  9.14e-12  (gate <= 1e-4)
-beam eb   20x2x2:10.67% -> 40x4x4:2.48% -> 60x6x6:0.79% -> 80x8x8:0.19%
+| spec | mesh | pre-gate (disp / vM) | SIMP | greyness `M_nd` | stiffness/gram | solid-only `ccx` gap | STL leaks / drift |
+|---|---|---|---|---|---|---|---|
+| `cantilever.toml` | `30x10x5` (1.5k vox, 4mm) | `0.0000%` / `0.0000%` | 185 iters (22.39s) | `0.59%` | `1.25x` | `0.66%` (528 elems, 0.14s) | `0` / `0.003%` |
+| `bracket_multiload.toml` | `20x15x5` (1.5k vox, 4mm, 2 opposing loads + bore) | `0.0000%` / `0.0000%` | 180 iters (36.03s) | `0.22%` | `0.94x` | `0.08%` (526 elems, 0.28s) | `0` / `0.004%` |
+| `cantilever_2mm.toml` | `60x20x10` (12k vox, 2mm, 42k DOFs) | skipped (`12k` pre-gate) | 136 iters (156.65s) | `0.01%` | `1.47x` | `0.00%` (4,200 elems, 0.75s) | `0` / `0.000%` |
 
-[DONE] simp topopt (cantilever-v01)
-tl;dr     35.0% material kept, greyness M_nd=0.83%, 225 iters in 27.23s
-material  Al6061-T6
-vol frac  35.00%
-greyness  0.83%  (gate <= 5.0%)
-filter r  6.00 mm
-comp c    82.93 (full) -> 189.56 N*mm (2.29x)
-tip disp  -0.189613 mm
-peak vM   44.32 MPa  (SF 6.23x)
-iters     225 (27.23s)
+*(honest note on `bracket_multiload`: keeping `35%` mass around a `24 mm` keep-out bore under two opposing `+-800 N` shear + `400 N` pull cases scores `0.94x` stiffness/gram vs the full-with-hole block — multi-load + big bore eats geometry margin fast. solver scaling under `1e-9` SIMP contrast with `BSR(3x3)` + 6 rigid-body-mode SA-AMG: `1.5k` vox = `0.19s`, `12k` vox = `1.56s`, `49k` vox (`163k` DOFs) = `7.81s`.)*
 
-[DONE] stl export (cantilever-v01)
-tl;dr    watertight binary STL (2840 tris, 0 leaks, 0.004% vol drift)
-mesh     1388 verts / 2840 tris
-leaks    boundary=0, non_manifold=0, flipped=0
-iso tau  0.4414
-volume   33598.82 mm^3 vs 33600.00 mm^3 voxel (0.004% drift)
-out      out/cantilever.stl
-```
+## what's in
 
-*(measured on Apple M1 8GB, Al6061-T6 `120 x 40 x 20 mm` @ `4 mm` voxels, `1000 N` tip load, CalculiX `2.23`.)*
+- **3D `C3D8` FEA solver:** vectorized CSR assembly, `splu` direct solver for small grids, `BSR(3x3)` + 6 rigid-body-mode elasticity AMG-PCG (`pyamg`) with preconditioner reuse so 8 GB RAM doesn't choke.
+- **independent multi-load SIMP + OC:** solves `K u_k = f_k` per load case (opposing loads don't cancel out), KD-tree cone filter (`min_thickness_mm`), ramped `tanh` projection, 6-connected load-path audit.
+- **keep-in / keep-out primitives:** `box` and `cylinder` zones in TOML (`[[keep_in]]`, `[[keep_out]]`).
+- **two-stage CalculiX gates + watertight STL:** pre-opt `C3D8` gate, post-opt pure-solid `ccx` verification, zero-padded Lewiner Marching Cubes with volume bisection + edge/winding/drift audit.
 
 ## layout
 
 hard boundaries between layers — `core/` knows zero physics so thermal and fluids can drop into `modules/` later without ripping the guts out:
 
-- `hephaestus/core/`: TOML spec parser (`tomllib`), `C3D8` voxel grid, TYTO cards + JSON hook, zero-padded Lewiner Marching Cubes + independent watertight/winding/volume auditor.
-- `hephaestus/modules/structural/`: `C3D8` 2x2x2 Gauss element math, vectorized CSR + `spsolve`/AMG-PCG solver, CalculiX `.inp`/`.dat` oracle bridge, validation gate, KD-tree cone filter + `tanh` projection, ramped SIMP + OC.
+- `hephaestus/core/`: TOML spec parser (`tomllib`), `C3D8` voxel grid + region masks, TYTO cards + JSON hook, watertight STL + auditor.
+- `hephaestus/modules/structural/`: `C3D8` 2x2x2 Gauss element math, hybrid `splu` / `BSR3+RBM` AMG solver, CalculiX `.inp`/`.dat` oracle bridge, pre/post CalculiX gates, cone filter + `tanh` projection, multi-load SIMP + OC.
 
 ## run it
 
@@ -55,9 +38,11 @@ needs Python 3.11+ and CalculiX (`ccx` — on macOS: `brew install costerwi/home
 python3.12 -m venv .venv
 .venv/bin/pip install -e .
 
-.venv/bin/hephaestus validate specs/cantilever.toml   # physics gate only
-.venv/bin/hephaestus run specs/cantilever.toml        # gate -> SIMP -> watertight STL
-.venv/bin/hephaestus run specs/cantilever.toml --json # machine-readable output for sweeps
+.venv/bin/hephaestus validate specs/cantilever.toml          # physics gate only
+.venv/bin/hephaestus run specs/cantilever.toml               # gate -> SIMP -> solid ccx verify -> STL
+.venv/bin/hephaestus run specs/bracket_multiload.toml        # multi-load + keep-out bore
+.venv/bin/hephaestus run specs/cantilever_2mm.toml --skip-gate
+.venv/bin/python benchmarks/run_bench.py                     # full torture benchmark
 ```
 
 <a href="https://nullsec.nl">

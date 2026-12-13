@@ -1,0 +1,55 @@
+# bracket-multiload — independent y-mirror load cases + cylindrical keep-out bore.
+# if summed naively the +-800 N shear cancels to pure axial pull; independent solve builds a symmetric twin-truss around the hole.
+
+[meta]
+name = "bracket-multiload"
+
+[design_space]
+length_mm = 80.0
+height_mm = 60.0
+width_mm = 20.0
+voxel_mm = 4.0
+
+[material]
+name = "Al6061-T6"
+E_mpa = 68900.0
+nu = 0.33
+yield_mpa = 276.0
+
+[boundary]
+fixed_face = "x_min"
+
+[[loads]]
+name = "up_shear"
+face = "x_max"
+region = "full_face"
+force_n = [400.0, 800.0, 0.0]
+weight = 1.0
+
+[[loads]]
+name = "down_shear"
+face = "x_max"
+region = "full_face"
+force_n = [400.0, -800.0, 0.0]
+weight = 1.0
+
+[[keep_out]]
+name = "clearance_bore"
+shape = "cylinder"
+center_mm = [40.0, 30.0, 10.0]
+axis = "z"
+radius_mm = 12.0
+length_mm = 24.0
+
+[optimize]
+volume_fraction = 0.35
+min_thickness_mm = 8.0
+penalty_schedule = [1.0, 2.0, 3.0]
+beta_schedule = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0]
+max_iters_per_stage = 30
+move_limit = 0.2
+tol = 0.01
+
+[export]
+stl_path = "out/bracket_multiload.stl"
+max_volume_drift_pct = 2.0
