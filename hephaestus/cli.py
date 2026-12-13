@@ -14,6 +14,7 @@ from hephaestus.core.spec import SpecError, load_spec
 from hephaestus.modules.structural.calculix import CalculiXError
 from hephaestus.modules.structural.fea import SolverError
 from hephaestus.modules.structural.gate import GateReport, ValidationGateError, run_validation_gate
+from hephaestus.modules.structural.simp import OptimizationError, SimpResult, run_simp
 
 
 def _print_gate_card(report: GateReport, spec_name: str) -> None:
@@ -46,6 +47,28 @@ def _cmd_validate(args: argparse.Namespace) -> int:
     return 0
 
 
+def _print_simp_card(res: SimpResult, spec_name: str, material_name: str) -> None:
+    ratio = res.final_compliance / res.initial_compliance
+    print_card(
+        tag="DONE",
+        title=f"simp topopt ({spec_name})",
+        tldr=(
+            f"{res.volume_fraction * 100:.1f}% material kept, "
+            f"greyness M_nd={res.greyness_mnd_pct:.2f}%, {res.total_iters} iters in {res.runtime_s:.2f}s"
+        ),
+        fields=[
+            ("material", material_name),
+            ("vol frac", f"{res.volume_fraction * 100:.2f}%"),
+            ("greyness", f"{res.greyness_mnd_pct:.2f}%  (gate <= 5.0%)"),
+            ("filter r", f"{res.r_min_mm:.2f} mm"),
+            ("comp c", f"{res.initial_compliance:.2f} (full) -> {res.final_compliance:.2f} N*mm ({ratio:.2f}x)"),
+            ("tip disp", f"{res.tip_disp_mm:.6f} mm"),
+            ("peak vM", f"{res.max_solid_vm_mpa:.2f} MPa  (SF {res.safety_factor:.2f}x)"),
+            ("iters", f"{res.total_iters} ({res.runtime_s:.2f}s)"),
+        ],
+    )
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
     spec = load_spec(args.spec)
     gate_report = None
@@ -54,7 +77,16 @@ def _cmd_run(args: argparse.Namespace) -> int:
         if not args.json:
             _print_gate_card(gate_report, spec.name)
 
-    raise NotImplementedError("SIMP topology optimisation + STL export drop in next (Phase 2/3)")
+    simp_res = run_simp(spec)
+    if args.json:
+        payload = {
+            "gate": None if gate_report is None else asdict(gate_report),
+            "simp": {k: v for k, v in asdict(simp_res).items() if k != "rho_phys"},
+        }
+        emit_json(payload)
+    else:
+        _print_simp_card(simp_res, spec.name, spec.material.name)
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -84,7 +116,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.func(args))
-    except (SpecError, CalculiXError, SolverError, ValidationGateError, ValueError) as exc:
+    except (SpecError, CalculiXError, SolverError, ValidationGateError, OptimizationError, ValueError) as exc:
         print_card(
             tag="FAIL",
             title="hephaestus aborted",
