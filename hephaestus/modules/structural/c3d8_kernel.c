@@ -1,0 +1,388 @@
+/* c3d8_kernel.c  C99 + OpenMP matrix-free 3D hex FEA & geometric multigrid kernels
+ * 8-color element sweeps give zero-atomic-contention matvec/diag and zero global K in RAM.
+ */
+
+#include <stdint.h>
+#include <stddef.h>
+
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
+static inline int node_idx(int ix, int iy, int iz, int nnx, int nny) {
+    return ix + nnx * (iy + nny * iz);
+}
+
+static inline int elem_idx(int ex, int ey, int ez, int nx, int ny) {
+    return ex + nx * (ey + ny * ez);
+}
+
+static inline void elem_nodes(
+    int ex, int ey, int ez, int nnx, int nny, int out_n[8]
+) {
+    out_n[0] = node_idx(ex,     ey,     ez,     nnx, nny);
+    out_n[1] = node_idx(ex + 1, ey,     ez,     nnx, nny);
+    out_n[2] = node_idx(ex + 1, ey + 1, ez,     nnx, nny);
+    out_n[3] = node_idx(ex,     ey + 1, ez,     nnx, nny);
+    out_n[4] = node_idx(ex,     ey,     ez + 1, nnx, nny);
+    out_n[5] = node_idx(ex + 1, ey,     ez + 1, nnx, nny);
+    out_n[6] = node_idx(ex + 1, ey + 1, ez + 1, nnx, nny);
+    out_n[7] = node_idx(ex,     ey + 1, ez + 1, nnx, nny);
+}
+
+void c3d8_matvec(
+    int nx, int ny, int nz,
+    const double *ke_unit,
+    const double *E_elem,
+    const double *x,
+    double *y,
+    const uint8_t *free_mask
+) {
+    const int nnx = nx + 1;
+    const int nny = ny + 1;
+    const int n_dof = 3 * nnx * nny * (nz + 1);
+
+    #pragma omp parallel for schedule(static)
+    for (int i = 0; i < n_dof; ++i) {
+        y[i] = 0.0;
+    }
+
+    // 8-color sweep: stride-2 elements never share a corner node, so zero write races
+    for (int cz = 0; cz < 2; ++cz) {
+        for (int cy = 0; cy < 2; ++cy) {
+            for (int cx = 0; cx < 2; ++cx) {
+                #pragma omp parallel for collapse(2) schedule(static)
+                for (int ez = cz; ez < nz; ez += 2) {
+                    for (int ey = cy; ey < ny; ey += 2) {
+                        for (int ex = cx; ex < nx; ex += 2) {
+                            const double Ee = E_elem[elem_idx(ex, ey, ez, nx, ny)];
+                            int nids[8];
+                            elem_nodes(ex, ey, ez, nnx, nny, nids);
+
+                            double ue[24];
+                            for (int a = 0; a < 8; ++a) {
+                                const int base = 3 * nids[a];
+                                ue[3 * a + 0] = free_mask[base + 0] ? x[base + 0] : 0.0;
+                                ue[3 * a + 1] = free_mask[base + 1] ? x[base + 1] : 0.0;
+                                ue[3 * a + 2] = free_mask[base + 2] ? x[base + 2] : 0.0;
+                            }
+
+                            double ye[24];
+                            for (int r = 0; r < 24; ++r) {
+                                const double *row = ke_unit + 24 * r;
+                                double acc = 0.0;
+                                for (int c = 0; c < 24; ++c) {
+                                    acc += row[c] * ue[c];
+                                }
+                                ye[r] = Ee * acc;
+                            }
+
+                            for (int a = 0; a < 8; ++a) {
+                                const int base = 3 * nids[a];
+                                if (free_mask[base + 0]) y[base + 0] += ye[3 * a + 0];
+                                if (free_mask[base + 1]) y[base + 1] += ye[3 * a + 1];
+                                if (free_mask[base + 2]) y[base + 2] += ye[3 * a + 2];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+void c3d8_block_diag_inv(
+    int nx, int ny, int nz,
+    const double *ke_unit,
+    const double *E_elem,
+    const uint8_t *free_mask,
+    double *d_inv
+) {
+    const int nnx = nx + 1;
+    const int nny = ny + 1;
+    const int n_nodes = nnx * nny * (nz + 1);
+
+    #pragma omp parallel for schedule(static)
+    for (int i = 0; i < 9 * n_nodes; ++i) {
+        d_inv[i] = 0.0;
+    }
+
+    // extract the 3x3 diagonal block for each local node a=0..7 from Ke_unit
+    double blk_unit[8][9];
+    for (int a = 0; a < 8; ++a) {
+        for (int r = 0; r < 3; ++r) {
+            for (int c = 0; c < 3; ++c) {
+                blk_unit[a][3 * r + c] = ke_unit[24 * (3 * a + r) + (3 * a + c)];
+            }
+        }
+    }
+
+    for (int cz = 0; cz < 2; ++cz) {
+        for (int cy = 0; cy < 2; ++cy) {
+            for (int cx = 0; cx < 2; ++cx) {
+                #pragma omp parallel for collapse(2) schedule(static)
+                for (int ez = cz; ez < nz; ez += 2) {
+                    for (int ey = cy; ey < ny; ey += 2) {
+                        for (int ex = cx; ex < nx; ex += 2) {
+                            const double Ee = E_elem[elem_idx(ex, ey, ez, nx, ny)];
+                            int nids[8];
+                            elem_nodes(ex, ey, ez, nnx, nny, nids);
+                            for (int a = 0; a < 8; ++a) {
+                                double *dst = d_inv + 9 * nids[a];
+                                const double *src = blk_unit[a];
+                                for (int k = 0; k < 9; ++k) {
+                                    dst[k] += Ee * src[k];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // invert every 3x3 SPD nodal block analytically
+    #pragma omp parallel for schedule(static)
+    for (int nid = 0; nid < n_nodes; ++nid) {
+        const int dbase = 3 * nid;
+        double *m = d_inv + 9 * nid;
+        const uint8_t f0 = free_mask[dbase + 0];
+        const uint8_t f1 = free_mask[dbase + 1];
+        const uint8_t f2 = free_mask[dbase + 2];
+
+        if (!f0 && !f1 && !f2) {
+            for (int k = 0; k < 9; ++k) m[k] = 0.0;
+            continue;
+        }
+        if (!f0) { m[0] = 1.0; m[1] = 0.0; m[2] = 0.0; m[3] = 0.0; m[6] = 0.0; }
+        if (!f1) { m[4] = 1.0; m[1] = 0.0; m[3] = 0.0; m[5] = 0.0; m[7] = 0.0; }
+        if (!f2) { m[8] = 1.0; m[2] = 0.0; m[5] = 0.0; m[6] = 0.0; m[7] = 0.0; }
+
+        const double a00 = m[0], a01 = m[1], a02 = m[2];
+        const double a10 = m[3], a11 = m[4], a12 = m[5];
+        const double a20 = m[6], a21 = m[7], a22 = m[8];
+
+        const double c00 =  (a11 * a22 - a12 * a21);
+        const double c01 = -(a10 * a22 - a12 * a20);
+        const double c02 =  (a10 * a21 - a11 * a20);
+        const double c10 = -(a01 * a22 - a02 * a21);
+        const double c11 =  (a00 * a22 - a02 * a20);
+        const double c12 = -(a00 * a21 - a01 * a20);
+        const double c20 =  (a01 * a12 - a02 * a11);
+        const double c21 = -(a00 * a12 - a02 * a10);
+        const double c22 =  (a00 * a11 - a01 * a10);
+
+        const double det = a00 * c00 + a01 * c01 + a02 * c02;
+        if (det <= 0.0) {
+            for (int k = 0; k < 9; ++k) m[k] = 0.0;
+            continue;
+        }
+        const double inv_det = 1.0 / det;
+        m[0] = f0 ? c00 * inv_det : 0.0;
+        m[1] = (f0 && f1) ? c10 * inv_det : 0.0;
+        m[2] = (f0 && f2) ? c20 * inv_det : 0.0;
+        m[3] = (f1 && f0) ? c01 * inv_det : 0.0;
+        m[4] = f1 ? c11 * inv_det : 0.0;
+        m[5] = (f1 && f2) ? c21 * inv_det : 0.0;
+        m[6] = (f2 && f0) ? c02 * inv_det : 0.0;
+        m[7] = (f2 && f1) ? c12 * inv_det : 0.0;
+        m[8] = f2 ? c22 * inv_det : 0.0;
+    }
+}
+
+void c3d8_apply_dinv(
+    int n_nodes,
+    const double *d_inv,
+    const uint8_t *free_mask,
+    const double *b,
+    double *x,
+    double omega
+) {
+    #pragma omp parallel for schedule(static)
+    for (int nid = 0; nid < n_nodes; ++nid) {
+        const int db = 3 * nid;
+        const double *m = d_inv + 9 * nid;
+        const double b0 = free_mask[db + 0] ? b[db + 0] : 0.0;
+        const double b1 = free_mask[db + 1] ? b[db + 1] : 0.0;
+        const double b2 = free_mask[db + 2] ? b[db + 2] : 0.0;
+        x[db + 0] = free_mask[db + 0] ? omega * (m[0] * b0 + m[1] * b1 + m[2] * b2) : 0.0;
+        x[db + 1] = free_mask[db + 1] ? omega * (m[3] * b0 + m[4] * b1 + m[5] * b2) : 0.0;
+        x[db + 2] = free_mask[db + 2] ? omega * (m[6] * b0 + m[7] * b1 + m[8] * b2) : 0.0;
+    }
+}
+
+void c3d8_block_jacobi_smooth(
+    int nx, int ny, int nz,
+    const double *ke_unit,
+    const double *E_elem,
+    const uint8_t *free_mask,
+    const double *d_inv,
+    const double *b,
+    double *x,
+    double *tmp_r,
+    double omega,
+    int n_sweeps
+) {
+    const int n_nodes = (nx + 1) * (ny + 1) * (nz + 1);
+    for (int s = 0; s < n_sweeps; ++s) {
+        c3d8_matvec(nx, ny, nz, ke_unit, E_elem, x, tmp_r, free_mask);
+        #pragma omp parallel for schedule(static)
+        for (int nid = 0; nid < n_nodes; ++nid) {
+            const int db = 3 * nid;
+            const double *m = d_inv + 9 * nid;
+            const double r0 = free_mask[db + 0] ? (b[db + 0] - tmp_r[db + 0]) : 0.0;
+            const double r1 = free_mask[db + 1] ? (b[db + 1] - tmp_r[db + 1]) : 0.0;
+            const double r2 = free_mask[db + 2] ? (b[db + 2] - tmp_r[db + 2]) : 0.0;
+            if (free_mask[db + 0]) x[db + 0] += omega * (m[0] * r0 + m[1] * r1 + m[2] * r2);
+            if (free_mask[db + 1]) x[db + 1] += omega * (m[3] * r0 + m[4] * r1 + m[5] * r2);
+            if (free_mask[db + 2]) x[db + 2] += omega * (m[6] * r0 + m[7] * r1 + m[8] * r2);
+        }
+    }
+}
+
+void c3d8_restrict(
+    int fnx, int fny, int fnz,
+    int sx, int sy, int sz,
+    const double *r_fine,
+    double *r_coarse,
+    const uint8_t *coarse_free_mask
+) {
+    const int cnx = fnx / sx;
+    const int cny = fny / sy;
+    const int cnz = fnz / sz;
+    const int fnnx = fnx + 1, fnny = fny + 1;
+    const int cnnx = cnx + 1, cnny = cny + 1, cnnz = cnz + 1;
+
+    const int ox_lo = -(sx - 1), ox_hi = (sx - 1);
+    const int oy_lo = -(sy - 1), oy_hi = (sy - 1);
+    const int oz_lo = -(sz - 1), oz_hi = (sz - 1);
+
+    #pragma omp parallel for collapse(2) schedule(static)
+    for (int cz = 0; cz < cnnz; ++cz) {
+        for (int cy = 0; cy < cnny; ++cy) {
+            for (int cx = 0; cx < cnnx; ++cx) {
+                const int cb = 3 * node_idx(cx, cy, cz, cnnx, cnny);
+                double s0 = 0.0, s1 = 0.0, s2 = 0.0;
+
+                for (int oz = oz_lo; oz <= oz_hi; ++oz) {
+                    const int fz = cz * sz + oz;
+                    if (fz < 0 || fz > fnz) continue;
+                    const double wz = (oz == 0) ? 1.0 : 0.5;
+                    for (int oy = oy_lo; oy <= oy_hi; ++oy) {
+                        const int fy = cy * sy + oy;
+                        if (fy < 0 || fy > fny) continue;
+                        const double wy = (oy == 0) ? 1.0 : 0.5;
+                        const double wyz = wy * wz;
+                        for (int ox = ox_lo; ox <= ox_hi; ++ox) {
+                            const int fx = cx * sx + ox;
+                            if (fx < 0 || fx > fnx) continue;
+                            const double w = ((ox == 0) ? 1.0 : 0.5) * wyz;
+                            const int fb = 3 * node_idx(fx, fy, fz, fnnx, fnny);
+                            s0 += w * r_fine[fb + 0];
+                            s1 += w * r_fine[fb + 1];
+                            s2 += w * r_fine[fb + 2];
+                        }
+                    }
+                }
+                r_coarse[cb + 0] = coarse_free_mask[cb + 0] ? s0 : 0.0;
+                r_coarse[cb + 1] = coarse_free_mask[cb + 1] ? s1 : 0.0;
+                r_coarse[cb + 2] = coarse_free_mask[cb + 2] ? s2 : 0.0;
+            }
+        }
+    }
+}
+
+void c3d8_prolong_add(
+    int fnx, int fny, int fnz,
+    int sx, int sy, int sz,
+    const double *e_coarse,
+    double *x_fine,
+    const uint8_t *fine_free_mask
+) {
+    const int cnx = fnx / sx;
+    const int cny = fny / sy;
+    const int fnnx = fnx + 1, fnny = fny + 1, fnnz = fnz + 1;
+    const int cnnx = cnx + 1, cnny = cny + 1;
+
+    #pragma omp parallel for collapse(2) schedule(static)
+    for (int fz = 0; fz < fnnz; ++fz) {
+        for (int fy = 0; fy < fnny; ++fy) {
+            int cz_i[2], cy_i[2];
+            double wz_v[2], wy_v[2];
+            int nz_cnt = (sz == 2 && (fz & 1)) ? 2 : 1;
+            int ny_cnt = (sy == 2 && (fy & 1)) ? 2 : 1;
+
+            if (sz == 1) { cz_i[0] = fz; wz_v[0] = 1.0; }
+            else if (fz & 1) { cz_i[0] = fz >> 1; cz_i[1] = cz_i[0] + 1; wz_v[0] = 0.5; wz_v[1] = 0.5; }
+            else { cz_i[0] = fz >> 1; wz_v[0] = 1.0; }
+
+            if (sy == 1) { cy_i[0] = fy; wy_v[0] = 1.0; }
+            else if (fy & 1) { cy_i[0] = fy >> 1; cy_i[1] = cy_i[0] + 1; wy_v[0] = 0.5; wy_v[1] = 0.5; }
+            else { cy_i[0] = fy >> 1; wy_v[0] = 1.0; }
+
+            for (int fx = 0; fx < fnnx; ++fx) {
+                int cx_i[2];
+                double wx_v[2];
+                int nx_cnt = (sx == 2 && (fx & 1)) ? 2 : 1;
+                if (sx == 1) { cx_i[0] = fx; wx_v[0] = 1.0; }
+                else if (fx & 1) { cx_i[0] = fx >> 1; cx_i[1] = cx_i[0] + 1; wx_v[0] = 0.5; wx_v[1] = 0.5; }
+                else { cx_i[0] = fx >> 1; wx_v[0] = 1.0; }
+
+                double a0 = 0.0, a1 = 0.0, a2 = 0.0;
+                for (int kz = 0; kz < nz_cnt; ++kz) {
+                    for (int ky = 0; ky < ny_cnt; ++ky) {
+                        const double wyz = wy_v[ky] * wz_v[kz];
+                        for (int kx = 0; kx < nx_cnt; ++kx) {
+                            const double w = wx_v[kx] * wyz;
+                            const int cb = 3 * node_idx(cx_i[kx], cy_i[ky], cz_i[kz], cnnx, cnny);
+                            a0 += w * e_coarse[cb + 0];
+                            a1 += w * e_coarse[cb + 1];
+                            a2 += w * e_coarse[cb + 2];
+                        }
+                    }
+                }
+                const int fb = 3 * node_idx(fx, fy, fz, fnnx, fnny);
+                if (fine_free_mask[fb + 0]) x_fine[fb + 0] += a0;
+                if (fine_free_mask[fb + 1]) x_fine[fb + 1] += a1;
+                if (fine_free_mask[fb + 2]) x_fine[fb + 2] += a2;
+            }
+        }
+    }
+}
+
+void c3d8_elem_ce(
+    int nx, int ny, int nz,
+    const double *ke_unit,
+    const double *u,
+    double *out_ce
+) {
+    const int nnx = nx + 1;
+    const int nny = ny + 1;
+
+    #pragma omp parallel for collapse(2) schedule(static)
+    for (int ez = 0; ez < nz; ++ez) {
+        for (int ey = 0; ey < ny; ++ey) {
+            for (int ex = 0; ex < nx; ++ex) {
+                int nids[8];
+                elem_nodes(ex, ey, ez, nnx, nny, nids);
+                double ue[24];
+                for (int a = 0; a < 8; ++a) {
+                    const int base = 3 * nids[a];
+                    ue[3 * a + 0] = u[base + 0];
+                    ue[3 * a + 1] = u[base + 1];
+                    ue[3 * a + 2] = u[base + 2];
+                }
+                double ce = 0.0;
+                for (int r = 0; r < 24; ++r) {
+                    const double *row = ke_unit + 24 * r;
+                    double dot = 0.0;
+                    for (int c = 0; c < 24; ++c) {
+                        dot += row[c] * ue[c];
+                    }
+                    ce += ue[r] * dot;
+                }
+                out_ce[elem_idx(ex, ey, ez, nx, ny)] = ce;
+            }
+        }
+    }
+}

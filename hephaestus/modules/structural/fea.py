@@ -14,6 +14,7 @@ from scipy.sparse import linalg as spla
 from hephaestus.core.grid import VoxelGrid
 from hephaestus.core.spec import LoadCase
 from hephaestus.modules.structural.element import stiffness_matrix_unit
+from hephaestus.modules.structural.mgcg import MGCGSolver
 
 
 class SolverError(RuntimeError):
@@ -100,7 +101,7 @@ def _rigid_body_modes(coords: np.ndarray) -> np.ndarray:
 class FEASolver:
     """precomputes sparsity pattern, unit Ke, and rigid-body modes once per grid."""
 
-    DIRECT_DOF_CUTOFF = 15_000
+    DIRECT_DOF_CUTOFF = 8_000
 
     def __init__(self, grid: VoxelGrid, nu: float):
         self.grid = grid
@@ -108,6 +109,7 @@ class FEASolver:
         self.ke_unit = stiffness_matrix_unit(grid.dx, grid.dy, grid.dz, self.nu)
         self._ke_flat = self.ke_unit.ravel()
         self._rbm = _rigid_body_modes(grid.node_coords)
+        self._mgcg_cache: dict[bytes, MGCGSolver] = {}
 
         # prebuild global COO row/col indices for every 24x24 entry of every element
         dofs = grid.elem_dofs  # (n_elem, 24)
@@ -162,8 +164,6 @@ class FEASolver:
             if f.shape != (self.grid.n_dof,):
                 raise ValueError(f"load_vectors[{idx}] shape {f.shape} != ({self.grid.n_dof},)")
 
-        K = self.assemble(E_elem)
-
         free_mask = np.ones(self.grid.n_dof, dtype=bool)
         free_mask[fixed_dofs] = False
         free_dofs = np.flatnonzero(free_mask)
@@ -173,8 +173,54 @@ class FEASolver:
 
         mode = solver
         if mode == "auto":
-            mode = "direct" if n_free <= self.DIRECT_DOF_CUTOFF else "amg"
+            mode = "direct" if n_free <= self.DIRECT_DOF_CUTOFF else "mgcg"
 
+        if mode == "mgcg":
+            if np.any(~np.isfinite(E_elem)) or np.any(E_elem <= 0.0):
+                raise SolverError("E_elem must be strictly positive and finite (no zero stiffness!)")
+            key = fixed_dofs.tobytes()
+            mg = self._mgcg_cache.get(key)
+            if mg is None:
+                mg = MGCGSolver(self.grid, self.nu, fixed_dofs)
+                self._mgcg_cache[key] = mg
+
+            if mg.supported:
+                mg.prepare(E_elem)
+                mg_results: list[FEAResult] = []
+                mg_ok = True
+                for k, f in enumerate(load_vectors):
+                    t_k = time.perf_counter() if k > 0 else t_all
+                    u0 = None if u0_list is None else u0_list[k]
+                    out = mg.solve_one(f, u0=u0, rtol=rtol)
+                    if out is None:
+                        mg_ok = False
+                        break
+                    u, _, rel_res = out
+                    if np.any(~np.isfinite(u)):
+                        mg_ok = False
+                        break
+                    elem_ce = mg.elem_ce(u)
+                    comp = float(np.dot(f, u))
+                    if comp <= 0.0 or not np.isfinite(comp):
+                        raise SolverError(f"bogus compliance={comp!r} on load {k}")
+                    mg_results.append(
+                        FEAResult(
+                            u=u,
+                            compliance=comp,
+                            elem_ce=elem_ce,
+                            solver_used="mgcg(c99+omp)",
+                            solve_time_s=time.perf_counter() - t_k,
+                            rel_residual=rel_res,
+                        )
+                    )
+                if mg_ok:
+                    return mg_results
+            if solver == "mgcg":
+                raise SolverError("matrix-free MGCG unsupported or failed to converge on this grid")
+            # transparent fallback if auto-selected MGCG ran into an uncoarsenable/extreme grid
+            mode = "amg"
+
+        K = self.assemble(E_elem)
         results: list[FEAResult] = []
 
         if mode == "direct":
@@ -214,7 +260,7 @@ class FEASolver:
             return results
 
         if mode != "amg":
-            raise ValueError(f"unknown solver mode {solver!r} (expected auto|direct|amg)")
+            raise ValueError(f"unknown solver mode {solver!r} (expected auto|direct|amg|mgcg)")
 
         # full-DOF Dirichlet matrix keeps 3x3 nodal block alignment intact for BSR AMG
         free_f = free_mask.astype(np.float64)
