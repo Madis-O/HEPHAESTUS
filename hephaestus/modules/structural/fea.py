@@ -1,5 +1,5 @@
 #fea.py  3D hex voxel linear elasticity solver
-# vectorized CSR assembly + hybrid direct (spsolve) / O(N) AMG-PCG linear solve.
+# vectorized CSR assembly + direct LU / BSR(3x3) rigid-body-mode elasticity AMG + multi-load.
 
 from __future__ import annotations
 
@@ -30,6 +30,20 @@ class FEAResult:
     rel_residual: float
 
 
+@dataclass
+class PreconditionerCache:
+    """holds a reusable AMG preconditioner across tiny SIMP density steps."""
+
+    M: object | None = None
+    last_iters: int = 999
+    age: int = 0
+
+    def reset(self) -> None:
+        self.M = None
+        self.last_iters = 999
+        self.age = 0
+
+
 def fixed_dofs_for_face(grid: VoxelGrid, fixed_face: str) -> np.ndarray:
     """clamp all 3 translational DOFs (ux, uy, uz) on every node of fixed_face."""
     nodes = grid.face_nodes(fixed_face)
@@ -41,20 +55,50 @@ def fixed_dofs_for_face(grid: VoxelGrid, fixed_face: str) -> np.ndarray:
     return dofs
 
 
-def build_load_vector(grid: VoxelGrid, loads: tuple[LoadCase, ...] | list[LoadCase]) -> np.ndarray:
-    """sum all load cases into a global nodal force vector f (shape 3*n_nodes)."""
+def _single_load_vector(grid: VoxelGrid, lc: LoadCase) -> np.ndarray:
     f = np.zeros(grid.n_dof, dtype=np.float64)
-    for lc in loads:
-        nodes, weights = grid.region_nodes_and_weights(lc.face, lc.region)
-        fx, fy, fz = lc.force_n
-        f[3 * nodes + 0] += weights * fx
-        f[3 * nodes + 1] += weights * fy
-        f[3 * nodes + 2] += weights * fz
+    nodes, weights = grid.region_nodes_and_weights(lc.face, lc.region)
+    fx, fy, fz = lc.force_n
+    f[3 * nodes + 0] = weights * fx
+    f[3 * nodes + 1] = weights * fy
+    f[3 * nodes + 2] = weights * fz
     return f
 
 
+def build_load_vectors(
+    grid: VoxelGrid, loads: tuple[LoadCase, ...] | list[LoadCase]
+) -> list[tuple[LoadCase, np.ndarray]]:
+    """build one independent global force vector per load case."""
+    return [(lc, _single_load_vector(grid, lc)) for lc in loads]
+
+
+def build_load_vector(grid: VoxelGrid, loads: tuple[LoadCase, ...] | list[LoadCase]) -> np.ndarray:
+    """sum all load cases into a single combined nodal force vector (shape 3*n_nodes)."""
+    f = np.zeros(grid.n_dof, dtype=np.float64)
+    for _, fk in build_load_vectors(grid, loads):
+        f += fk
+    return f
+
+
+def _rigid_body_modes(coords: np.ndarray) -> np.ndarray:
+    """exact 6 rigid-body modes (3 translations + 3 rotations) for 3x3 elasticity AMG."""
+    n_nodes = len(coords)
+    c = coords - np.mean(coords, axis=0, keepdims=True)
+    B = np.zeros((3 * n_nodes, 6), dtype=np.float64)
+    B[0::3, 0] = 1.0
+    B[1::3, 1] = 1.0
+    B[2::3, 2] = 1.0
+    B[0::3, 3] = -c[:, 1]
+    B[1::3, 3] = c[:, 0]
+    B[1::3, 4] = -c[:, 2]
+    B[2::3, 4] = c[:, 1]
+    B[2::3, 5] = -c[:, 0]
+    B[0::3, 5] = c[:, 2]
+    return B
+
+
 class FEASolver:
-    """precomputes sparsity pattern and unit Ke once so SIMP loops don't rebuild indices."""
+    """precomputes sparsity pattern, unit Ke, and rigid-body modes once per grid."""
 
     DIRECT_DOF_CUTOFF = 15_000
 
@@ -63,6 +107,7 @@ class FEASolver:
         self.nu = float(nu)
         self.ke_unit = stiffness_matrix_unit(grid.dx, grid.dy, grid.dz, self.nu)
         self._ke_flat = self.ke_unit.ravel()
+        self._rbm = _rigid_body_modes(grid.node_coords)
 
         # prebuild global COO row/col indices for every 24x24 entry of every element
         dofs = grid.elem_dofs  # (n_elem, 24)
@@ -84,19 +129,38 @@ class FEASolver:
         K.sum_duplicates()
         return K
 
-    def solve(
+    def _build_amg_precond(
+        self, K_dir: sparse.bsr_matrix, free_mask: np.ndarray
+    ) -> object:
+        # 3x3 nodal blocks + 6 rigid-body modes keeps AMG fast even under 1e-9 SIMP void contrast
+        B_bc = self._rbm.copy()
+        B_bc[~free_mask, :] = 0.0
+        ml = pyamg.smoothed_aggregation_solver(
+            K_dir,
+            B=B_bc,
+            symmetry="symmetric",
+            strength="symmetric",
+            smooth=("energy", {"krylov": "cg"}),
+        )
+        return ml.aspreconditioner(cycle="V")
+
+    def solve_many(
         self,
         E_elem: np.ndarray,
-        f: np.ndarray,
+        load_vectors: list[np.ndarray] | tuple[np.ndarray, ...],
         fixed_dofs: np.ndarray,
         solver: str = "auto",
-        u0: np.ndarray | None = None,
-        rtol: float = 1e-8,
-    ) -> FEAResult:
-        """solve K u = f on free DOFs, check residual, and return compliance + u_e^T Ke u_e."""
-        t0 = time.perf_counter()
-        if f.shape != (self.grid.n_dof,):
-            raise ValueError(f"load vector shape {f.shape} != ({self.grid.n_dof},)")
+        u0_list: list[np.ndarray] | None = None,
+        rtol: float = 1e-7,
+        precond_cache: PreconditionerCache | None = None,
+    ) -> list[FEAResult]:
+        """solve K u_k = f_k for all load cases using ONE assembly and ONE setup/factorization."""
+        t_all = time.perf_counter()
+        if not load_vectors:
+            raise ValueError("load_vectors cannot be empty")
+        for idx, f in enumerate(load_vectors):
+            if f.shape != (self.grid.n_dof,):
+                raise ValueError(f"load_vectors[{idx}] shape {f.shape} != ({self.grid.n_dof},)")
 
         K = self.assemble(E_elem)
 
@@ -107,58 +171,152 @@ class FEASolver:
         if n_free == 0:
             raise SolverError("zero free DOFs — everything is clamped!")
 
-        K_ff = K[free_dofs, :][:, free_dofs].tocsr()
-        f_f = f[free_dofs]
-        f_norm = float(np.linalg.norm(f_f))
-        if f_norm == 0.0:
-            raise SolverError("free-DOF force vector is identically zero (load fell on clamp?)")
-
         mode = solver
         if mode == "auto":
             mode = "direct" if n_free <= self.DIRECT_DOF_CUTOFF else "amg"
 
+        results: list[FEAResult] = []
+
         if mode == "direct":
-            u_f = spla.spsolve(K_ff, f_f)
-            solver_used = "direct(spsolve)"
-        elif mode == "amg":
-            # Smoothed Aggregation AMG + CG keeps memory O(N) on 8 GB RAM
-            ml = pyamg.smoothed_aggregation_solver(K_ff)
-            M = ml.aspreconditioner(cycle="V")
-            x0 = None if u0 is None else u0[free_dofs]
-            u_f, info = spla.cg(K_ff, f_f, x0=x0, rtol=rtol, maxiter=2000, M=M)
-            if info != 0:
-                raise SolverError(f"AMG-PCG failed to converge (scipy cg info={info})")
-            solver_used = "amg+cg"
-        else:
+            K_ff = K[free_dofs, :][:, free_dofs].tocsc()
+            lu = spla.splu(K_ff)
+            solver_used = "direct(splu)"
+            for k, f in enumerate(load_vectors):
+                t_k = time.perf_counter() if k > 0 else t_all
+                f_f = f[free_dofs]
+                f_norm = float(np.linalg.norm(f_f))
+                if f_norm == 0.0:
+                    raise SolverError(f"load {k} has zero free-DOF force (load fell on clamp?)")
+                u_f = lu.solve(f_f)
+                if np.any(~np.isfinite(u_f)):
+                    raise SolverError(f"{solver_used} returned NaN/Inf displacements")
+                rel_res = float(np.linalg.norm(K_ff @ u_f - f_f) / f_norm)
+                if not np.isfinite(rel_res) or rel_res > 1e-5:
+                    raise SolverError(f"{solver_used} residual too high: {rel_res:.3e} > 1e-5")
+
+                u = np.zeros(self.grid.n_dof, dtype=np.float64)
+                u[free_dofs] = u_f
+                u_elem = u[self.grid.elem_dofs]
+                elem_ce = np.einsum("ei,ei->e", u_elem, u_elem @ self.ke_unit)
+                comp = float(np.dot(f, u))
+                if comp <= 0.0 or not np.isfinite(comp):
+                    raise SolverError(f"bogus compliance={comp!r} on load {k}")
+                results.append(
+                    FEAResult(
+                        u=u,
+                        compliance=comp,
+                        elem_ce=elem_ce,
+                        solver_used=solver_used,
+                        solve_time_s=time.perf_counter() - t_k,
+                        rel_residual=rel_res,
+                    )
+                )
+            return results
+
+        if mode != "amg":
             raise ValueError(f"unknown solver mode {solver!r} (expected auto|direct|amg)")
 
-        if np.any(~np.isfinite(u_f)):
-            raise SolverError(f"{solver_used} returned NaN/Inf displacements")
+        # full-DOF Dirichlet matrix keeps 3x3 nodal block alignment intact for BSR AMG
+        free_f = free_mask.astype(np.float64)
+        D_free = sparse.diags(free_f)
+        diag_fix = sparse.diags((~free_mask).astype(np.float64) * float(np.max(E_elem)))
+        K_dir = (D_free @ K @ D_free + diag_fix).tobsr(blocksize=(3, 3))
 
-        res = K_ff @ u_f - f_f
-        rel_res = float(np.linalg.norm(res) / f_norm)
-        if not np.isfinite(rel_res) or rel_res > 1e-5:
-            raise SolverError(
-                f"{solver_used} residual too high: {rel_res:.3e} > 1e-5 (ill-conditioned or broken BCs?)"
+        M = None
+        reused = False
+        if (
+            precond_cache is not None
+            and precond_cache.M is not None
+            and precond_cache.last_iters <= 25
+            and precond_cache.age < 8
+        ):
+            M = precond_cache.M
+            reused = True
+        else:
+            M = self._build_amg_precond(K_dir, free_mask)
+            if precond_cache is not None:
+                precond_cache.M = M
+                precond_cache.age = 0
+
+        solver_used = "amg+bsr3"
+        max_iters_seen = 0
+
+        for k, f in enumerate(load_vectors):
+            t_k = time.perf_counter() if k > 0 else t_all
+            f_dir = f * free_f
+            f_norm = float(np.linalg.norm(f_dir))
+            if f_norm == 0.0:
+                raise SolverError(f"load {k} has zero free-DOF force (load fell on clamp?)")
+
+            x0 = None if u0_list is None else (u0_list[k] * free_f)
+            iters = [0]
+
+            def _cb(_: np.ndarray) -> None:
+                iters[0] += 1
+
+            maxit = 45 if reused else 400
+            u, info = spla.cg(K_dir, f_dir, x0=x0, rtol=rtol, maxiter=maxit, M=M, callback=_cb)
+
+            # if stale cached preconditioner struggled, rebuild once and finish cleanly
+            if info != 0 and reused:
+                M = self._build_amg_precond(K_dir, free_mask)
+                reused = False
+                if precond_cache is not None:
+                    precond_cache.M = M
+                    precond_cache.age = 0
+                iters[0] = 0
+                u, info = spla.cg(K_dir, f_dir, x0=x0, rtol=rtol, maxiter=400, M=M, callback=_cb)
+
+            if info != 0:
+                raise SolverError(f"BSR3-AMG PCG failed to converge on load {k} (cg info={info})")
+            if np.any(~np.isfinite(u)):
+                raise SolverError(f"{solver_used} returned NaN/Inf displacements")
+
+            u[~free_mask] = 0.0
+            rel_res = float(np.linalg.norm(K_dir @ u - f_dir) / f_norm)
+            if not np.isfinite(rel_res) or rel_res > 1e-5:
+                raise SolverError(f"{solver_used} residual too high: {rel_res:.3e} > 1e-5")
+
+            max_iters_seen = max(max_iters_seen, iters[0])
+            u_elem = u[self.grid.elem_dofs]
+            elem_ce = np.einsum("ei,ei->e", u_elem, u_elem @ self.ke_unit)
+            comp = float(np.dot(f, u))
+            if comp <= 0.0 or not np.isfinite(comp):
+                raise SolverError(f"bogus compliance={comp!r} on load {k}")
+
+            results.append(
+                FEAResult(
+                    u=u,
+                    compliance=comp,
+                    elem_ce=elem_ce,
+                    solver_used=solver_used,
+                    solve_time_s=time.perf_counter() - t_k,
+                    rel_residual=rel_res,
+                )
             )
 
-        u = np.zeros(self.grid.n_dof, dtype=np.float64)
-        u[free_dofs] = u_f
+        if precond_cache is not None:
+            precond_cache.last_iters = max_iters_seen
+            precond_cache.age += 1
 
-        # u_e^T Ke_unit u_e per element — needed for compliance and SIMP sensitivity
-        u_elem = u[self.grid.elem_dofs]  # (n_elem, 24)
-        ku_elem = u_elem @ self.ke_unit
-        elem_ce = np.einsum("ei,ei->e", u_elem, ku_elem)
-        compliance = float(np.dot(f, u))
-        if compliance <= 0.0 or not np.isfinite(compliance):
-            raise SolverError(f"bogus compliance={compliance!r} — check load vs clamp")
+        return results
 
-        dt = time.perf_counter() - t0
-        return FEAResult(
-            u=u,
-            compliance=compliance,
-            elem_ce=elem_ce,
-            solver_used=solver_used,
-            solve_time_s=dt,
-            rel_residual=rel_res,
-        )
+    def solve(
+        self,
+        E_elem: np.ndarray,
+        f: np.ndarray,
+        fixed_dofs: np.ndarray,
+        solver: str = "auto",
+        u0: np.ndarray | None = None,
+        rtol: float = 1e-8,
+    ) -> FEAResult:
+        """solve single K u = f on free DOFs, check residual, and return compliance + u_e^T Ke u_e."""
+        u0_list = None if u0 is None else [u0]
+        return self.solve_many(
+            E_elem=E_elem,
+            load_vectors=[f],
+            fixed_dofs=fixed_dofs,
+            solver=solver,
+            u0_list=u0_list,
+            rtol=rtol,
+        )[0]
