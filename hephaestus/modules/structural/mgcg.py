@@ -23,10 +23,25 @@ _C_U8_PTR = ctypes.POINTER(ctypes.c_uint8)
 
 _LIB_CACHE: ctypes.CDLL | None = None
 _LIB_FAILED = False
+_LIB_META: dict[str, object] = {
+    "available": False,
+    "library_path": None,
+    "openmp_enabled": False,
+    "compiler": None,
+}
+
+
+def mgcg_status() -> dict[str, object]:
+    """compile/load kernel if needed and report C99/OpenMP MGCG availability."""
+    lib = _compile_and_load_lib()
+    meta = dict(_LIB_META)
+    if lib is not None and hasattr(lib, "c3d8_has_openmp"):
+        meta["openmp_enabled"] = bool(lib.c3d8_has_openmp())
+    return meta
 
 
 def _compile_and_load_lib() -> ctypes.CDLL | None:
-    """compile c3d8_kernel.c with OpenMP if available; cache .so next to _build/."""
+    """compile c3d8_kernel.c with OpenMP if available; cache shared lib in _build/."""
     global _LIB_CACHE, _LIB_FAILED
     if _LIB_CACHE is not None:
         return _LIB_CACHE
@@ -37,54 +52,80 @@ def _compile_and_load_lib() -> ctypes.CDLL | None:
     src = here / "c3d8_kernel.c"
     build_dir = here / "_build"
     build_dir.mkdir(exist_ok=True)
-    ext = ".dylib" if platform.system() == "Darwin" else ".so"
+    sys_name = platform.system()
+    if sys_name == "Darwin":
+        ext = ".dylib"
+    elif sys_name == "Windows":
+        ext = ".dll"
+    else:
+        ext = ".so"
     lib_path = build_dir / f"libc3d8{ext}"
 
+    used_cc: str | None = None
     needs_build = (not lib_path.is_file()) or (src.stat().st_mtime > lib_path.stat().st_mtime)
     if needs_build:
-        cc = shutil.which("clang") or shutil.which("gcc") or shutil.which("cc")
-        if not cc:
+        cmds: list[tuple[str, list[str]]] = []
+        if sys_name == "Darwin":
+            cc = shutil.which("clang") or shutil.which("gcc") or shutil.which("cc")
+            if cc:
+                omp_inc = Path("/opt/homebrew/opt/libomp/include")
+                omp_lib = Path("/opt/homebrew/opt/libomp/lib")
+                if omp_inc.is_dir() and omp_lib.is_dir():
+                    cmds.append(
+                        (
+                            cc,
+                            [
+                                cc, "-O3", "-mcpu=native", "-shared", "-fPIC",
+                                "-Xpreprocessor", "-fopenmp",
+                                f"-I{omp_inc}", f"-L{omp_lib}", "-lomp",
+                                str(src), "-o", str(lib_path),
+                            ],
+                        )
+                    )
+                cmds.append((cc, [cc, "-O3", "-mcpu=native", "-shared", "-fPIC", str(src), "-o", str(lib_path)]))
+        elif sys_name == "Windows":
+            for cc_name in ("clang", "gcc"):
+                cc = shutil.which(cc_name)
+                if cc:
+                    cmds.append((cc, [cc, "-O3", "-shared", "-fopenmp", str(src), "-o", str(lib_path)]))
+                    cmds.append((cc, [cc, "-O3", "-shared", str(src), "-o", str(lib_path)]))
+            cl = shutil.which("cl")
+            if cl:
+                cmds.append((cl, [cl, "/nologo", "/O2", "/LD", "/openmp", str(src), f"/Fe:{lib_path}"]))
+                cmds.append((cl, [cl, "/nologo", "/O2", "/LD", str(src), f"/Fe:{lib_path}"]))
+        else:
+            cc = shutil.which("clang") or shutil.which("gcc") or shutil.which("cc")
+            if cc:
+                cmds.append((cc, [cc, "-O3", "-march=native", "-shared", "-fPIC", "-fopenmp", str(src), "-o", str(lib_path)]))
+                cmds.append((cc, [cc, "-O3", "-shared", "-fPIC", str(src), "-o", str(lib_path)]))
+
+        if not cmds:
             _LIB_FAILED = True
             return None
 
-        cmds: list[list[str]] = []
-        if platform.system() == "Darwin":
-            omp_inc = Path("/opt/homebrew/opt/libomp/include")
-            omp_lib = Path("/opt/homebrew/opt/libomp/lib")
-            if omp_inc.is_dir() and omp_lib.is_dir():
-                cmds.append(
-                    [
-                        cc,
-                        "-O3",
-                        "-mcpu=native",
-                        "-shared",
-                        "-fPIC",
-                        "-Xpreprocessor",
-                        "-fopenmp",
-                        f"-I{omp_inc}",
-                        f"-L{omp_lib}",
-                        "-lomp",
-                        str(src),
-                        "-o",
-                        str(lib_path),
-                    ]
-                )
-            cmds.append([cc, "-O3", "-mcpu=native", "-shared", "-fPIC", str(src), "-o", str(lib_path)])
-        else:
-            cmds.append([cc, "-O3", "-march=native", "-shared", "-fPIC", "-fopenmp", str(src), "-o", str(lib_path)])
-            cmds.append([cc, "-O3", "-shared", "-fPIC", str(src), "-o", str(lib_path)])
-
         built = False
-        for cmd in cmds:
+        for cc_used, cmd in cmds:
             proc = subprocess.run(cmd, capture_output=True, text=True)
             if proc.returncode == 0 and lib_path.is_file():
                 built = True
+                used_cc = cc_used
                 break
         if not built:
             _LIB_FAILED = True
             return None
 
-    lib = ctypes.CDLL(str(lib_path))
+    try:
+        lib = ctypes.CDLL(str(lib_path))
+    except OSError:
+        _LIB_FAILED = True
+        return None
+
+    if hasattr(lib, "c3d8_has_openmp"):
+        lib.c3d8_has_openmp.restype = ctypes.c_int
+
+    _LIB_META["available"] = True
+    _LIB_META["library_path"] = str(lib_path)
+    _LIB_META["compiler"] = used_cc or "cached"
 
     lib.c3d8_matvec.argtypes = [
         ctypes.c_int, ctypes.c_int, ctypes.c_int,

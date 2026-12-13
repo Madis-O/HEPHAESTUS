@@ -4,8 +4,13 @@
 from __future__ import annotations
 
 from pathlib import Path
-import resource
+import platform
 import time
+
+try:
+    import resource
+except ImportError:  # Windows has no POSIX resource module
+    resource = None
 
 import numpy as np
 
@@ -43,9 +48,14 @@ def bench_solver_scaling() -> None:
         )
         E_elem = np.where(solid, 68900.0, 1e-9 * 68900.0)
         res = fea.solve(E_elem, f, fix, solver=mode, rtol=1e-6)
-        rss_mb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1024 * 1024)
+        if resource is None:
+            rss_str = "n/a"
+        else:
+            raw_rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            rss_mb = raw_rss / (1024 * 1024) if platform.system() == "Darwin" else raw_rss / 1024
+            rss_str = f"{rss_mb:5.0f} MB"
         print(
-            f"  {label:22s} | {grid.n_dof:6d} DOFs | {res.solve_time_s:5.3f}s | {res.solver_used:14s} | rss={rss_mb:5.0f} MB"
+            f"  {label:22s} | {grid.n_dof:6d} DOFs | {res.solve_time_s:5.3f}s | {res.solver_used:14s} | rss={rss_str}"
         )
     print()
 

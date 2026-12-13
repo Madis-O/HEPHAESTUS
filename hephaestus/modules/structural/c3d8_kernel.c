@@ -5,9 +5,31 @@
 #include <stdint.h>
 #include <stddef.h>
 
+#ifdef _WIN32
+#define HEPH_EXPORT __declspec(dllexport)
+#else
+#define HEPH_EXPORT
+#endif
+
 #ifdef _OPENMP
 #include <omp.h>
 #endif
+
+#if defined(_OPENMP) && !defined(_MSC_VER)
+#define HEPH_OMP_COLLAPSE2 _Pragma("omp parallel for collapse(2) schedule(static)")
+#elif defined(_OPENMP)
+#define HEPH_OMP_COLLAPSE2 _Pragma("omp parallel for schedule(static)")
+#else
+#define HEPH_OMP_COLLAPSE2
+#endif
+
+HEPH_EXPORT int c3d8_has_openmp(void) {
+#ifdef _OPENMP
+    return 1;
+#else
+    return 0;
+#endif
+}
 
 static inline int node_idx(int ix, int iy, int iz, int nnx, int nny) {
     return ix + nnx * (iy + nny * iz);
@@ -30,7 +52,7 @@ static inline void elem_nodes(
     out_n[7] = node_idx(ex,     ey + 1, ez + 1, nnx, nny);
 }
 
-void c3d8_matvec(
+HEPH_EXPORT void c3d8_matvec(
     int nx, int ny, int nz,
     const double *ke_unit,
     const double *E_elem,
@@ -51,7 +73,7 @@ void c3d8_matvec(
     for (int cz = 0; cz < 2; ++cz) {
         for (int cy = 0; cy < 2; ++cy) {
             for (int cx = 0; cx < 2; ++cx) {
-                #pragma omp parallel for collapse(2) schedule(static)
+                HEPH_OMP_COLLAPSE2
                 for (int ez = cz; ez < nz; ez += 2) {
                     for (int ey = cy; ey < ny; ey += 2) {
                         for (int ex = cx; ex < nx; ex += 2) {
@@ -91,7 +113,7 @@ void c3d8_matvec(
     }
 }
 
-void c3d8_block_diag_inv(
+HEPH_EXPORT void c3d8_block_diag_inv(
     int nx, int ny, int nz,
     const double *ke_unit,
     const double *E_elem,
@@ -120,7 +142,7 @@ void c3d8_block_diag_inv(
     for (int cz = 0; cz < 2; ++cz) {
         for (int cy = 0; cy < 2; ++cy) {
             for (int cx = 0; cx < 2; ++cx) {
-                #pragma omp parallel for collapse(2) schedule(static)
+                HEPH_OMP_COLLAPSE2
                 for (int ez = cz; ez < nz; ez += 2) {
                     for (int ey = cy; ey < ny; ey += 2) {
                         for (int ex = cx; ex < nx; ex += 2) {
@@ -190,7 +212,7 @@ void c3d8_block_diag_inv(
     }
 }
 
-void c3d8_apply_dinv(
+HEPH_EXPORT void c3d8_apply_dinv(
     int n_nodes,
     const double *d_inv,
     const uint8_t *free_mask,
@@ -211,7 +233,7 @@ void c3d8_apply_dinv(
     }
 }
 
-void c3d8_block_jacobi_smooth(
+HEPH_EXPORT void c3d8_block_jacobi_smooth(
     int nx, int ny, int nz,
     const double *ke_unit,
     const double *E_elem,
@@ -240,7 +262,7 @@ void c3d8_block_jacobi_smooth(
     }
 }
 
-void c3d8_restrict(
+HEPH_EXPORT void c3d8_restrict(
     int fnx, int fny, int fnz,
     int sx, int sy, int sz,
     const double *r_fine,
@@ -257,7 +279,7 @@ void c3d8_restrict(
     const int oy_lo = -(sy - 1), oy_hi = (sy - 1);
     const int oz_lo = -(sz - 1), oz_hi = (sz - 1);
 
-    #pragma omp parallel for collapse(2) schedule(static)
+    HEPH_OMP_COLLAPSE2
     for (int cz = 0; cz < cnnz; ++cz) {
         for (int cy = 0; cy < cnny; ++cy) {
             for (int cx = 0; cx < cnnx; ++cx) {
@@ -292,7 +314,7 @@ void c3d8_restrict(
     }
 }
 
-void c3d8_prolong_add(
+HEPH_EXPORT void c3d8_prolong_add(
     int fnx, int fny, int fnz,
     int sx, int sy, int sz,
     const double *e_coarse,
@@ -304,7 +326,7 @@ void c3d8_prolong_add(
     const int fnnx = fnx + 1, fnny = fny + 1, fnnz = fnz + 1;
     const int cnnx = cnx + 1, cnny = cny + 1;
 
-    #pragma omp parallel for collapse(2) schedule(static)
+    HEPH_OMP_COLLAPSE2
     for (int fz = 0; fz < fnnz; ++fz) {
         for (int fy = 0; fy < fnny; ++fy) {
             int cz_i[2], cy_i[2];
@@ -350,7 +372,7 @@ void c3d8_prolong_add(
     }
 }
 
-void c3d8_elem_ce(
+HEPH_EXPORT void c3d8_elem_ce(
     int nx, int ny, int nz,
     const double *ke_unit,
     const double *u,
@@ -359,7 +381,7 @@ void c3d8_elem_ce(
     const int nnx = nx + 1;
     const int nny = ny + 1;
 
-    #pragma omp parallel for collapse(2) schedule(static)
+    HEPH_OMP_COLLAPSE2
     for (int ez = 0; ez < nz; ++ez) {
         for (int ey = 0; ey < ny; ++ey) {
             for (int ex = 0; ex < nx; ++ex) {

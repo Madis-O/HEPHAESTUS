@@ -11,6 +11,7 @@ import numpy as np
 
 from hephaestus.core.grid import VoxelGrid
 from hephaestus.core.spec import LoadCase, load_spec
+from hephaestus.modules.structural.calculix import has_ccx
 from hephaestus.modules.structural.fea import FEASolver, build_load_vector, fixed_dofs_for_face
 from hephaestus.modules.structural.filter import DensityFilter, heaviside_project
 from hephaestus.modules.structural.mma import MMAOptimizer
@@ -93,11 +94,13 @@ class V04MmaAndStressTests(unittest.TestCase):
 
         ds = s_mma.design_space
         grid = VoxelGrid(ds.nx, ds.ny, ds.nz, ds.voxel_mm)
-        v_oc = verify_optimized_with_calculix(s_oc, grid, r_oc)
-        v_mma = verify_optimized_with_calculix(s_mma, grid, r_mma)
-
         self.assertLessEqual(r_mma.greyness_mnd_pct, 5.0)
-        self.assertLess(v_mma.ccx_max_vm_mpa, v_oc.ccx_max_vm_mpa)
+        self.assertLess(r_mma.interior_peak_vm_mpa, r_oc.interior_peak_vm_mpa)
+
+        if has_ccx():
+            v_oc = verify_optimized_with_calculix(s_oc, grid, r_oc)
+            v_mma = verify_optimized_with_calculix(s_mma, grid, r_mma)
+            self.assertLess(v_mma.ccx_max_vm_mpa, v_oc.ccx_max_vm_mpa)
 
 
 if __name__ == "__main__":

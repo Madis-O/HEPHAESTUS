@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import subprocess
@@ -37,22 +39,64 @@ class SubsetCCXResult:
     runtime_s: float
 
 
+def _ccx_install_hint() -> str:
+    sys_name = platform.system()
+    if sys_name == "Darwin":
+        return "brew install costerwi/homebrew-calculix/calculix-ccx"
+    if sys_name == "Windows":
+        return "install CalculiX ccx.exe (e.g. via conda-forge or PrePoMax) and add to PATH or set HEPHAESTUS_CCX"
+    return "sudo apt-get install -y calculix-ccx"
+
+
 def find_ccx() -> Path:
-    """locate the headless CalculiX binary (ccx or versioned ccx_2.xx) or fail loud."""
+    """locate the headless CalculiX binary across macOS, Linux, and Windows or fail loud."""
+    for env_key in ("HEPHAESTUS_CCX", "CCX_PATH"):
+        raw = os.environ.get(env_key, "").strip()
+        if raw:
+            p = Path(raw).expanduser()
+            if p.is_file():
+                return p
+
     for name in ("ccx", "ccx_2.23", "ccx_2.22", "ccx_2.21"):
         found = shutil.which(name)
         if found:
             return Path(found)
-    for bindir in (Path("/opt/homebrew/bin"), Path("/usr/local/bin")):
-        if bindir.is_dir():
-            matches = sorted(bindir.glob("ccx*"), reverse=True)
-            for m in matches:
-                if m.is_file():
-                    return m
-    raise CalculiXError(
-        "CalculiX (ccx) not found on PATH. install it on macOS with: "
-        "brew install costerwi/homebrew-calculix/calculix-ccx"
-    )
+
+    if platform.system() != "Windows":
+        for bindir in (Path("/opt/homebrew/bin"), Path("/usr/local/bin"), Path("/usr/bin")):
+            if bindir.is_dir():
+                matches = sorted(bindir.glob("ccx*"), reverse=True)
+                for m in matches:
+                    if m.is_file():
+                        return m
+
+    raise CalculiXError(f"CalculiX (ccx) not found. Install it with: {_ccx_install_hint()}")
+
+
+def has_ccx() -> bool:
+    """return True if CalculiX ccx is available on this host."""
+    try:
+        find_ccx()
+        return True
+    except CalculiXError:
+        return False
+
+
+def ccx_version() -> str | None:
+    """query CalculiX version string if installed, else None."""
+    try:
+        ccx_bin = find_ccx()
+    except CalculiXError:
+        return None
+    try:
+        proc = subprocess.run([str(ccx_bin), "-v"], capture_output=True, text=True, timeout=10)
+        out = (proc.stdout + "\n" + proc.stderr).strip()
+        for line in out.splitlines():
+            if "version" in line.lower() or "calculix" in line.lower():
+                return line.strip()
+        return ccx_bin.name
+    except Exception:
+        return ccx_bin.name
 
 
 def _write_id_set(lines: list[str], ids_1based: np.ndarray) -> None:
