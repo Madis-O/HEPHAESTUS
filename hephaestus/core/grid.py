@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 if TYPE_CHECKING:
-    from hephaestus.core.spec import RegionPrimitive
+    from hephaestus.core.spec import Boundary, RegionPrimitive
 
 
 class VoxelGrid:
@@ -129,9 +129,54 @@ class VoxelGrid:
             raise ValueError(f"unknown face {face!r}")
         return np.flatnonzero(mask)
 
-    def region_nodes_and_weights(self, face: str, region: str) -> tuple[np.ndarray, np.ndarray]:
+    def boundary_nodes(self, boundary: Boundary) -> np.ndarray:
+        """return 0-based node IDs for a boundary (full face or restricted to box_min_mm..box_max_mm)."""
+        nodes = self.face_nodes(boundary.fixed_face)
+        if boundary.box_min_mm is not None and boundary.box_max_mm is not None:
+            coords = self.node_coords[nodes]
+            lo = np.asarray(boundary.box_min_mm, dtype=np.float64) - 1e-6
+            hi = np.asarray(boundary.box_max_mm, dtype=np.float64) + 1e-6
+            keep = np.all((coords >= lo) & (coords <= hi), axis=1)
+            nodes = nodes[keep]
+            if len(nodes) == 0:
+                raise ValueError(
+                    f"no nodes selected for boundary face={boundary.fixed_face!r} inside box"
+                )
+        return nodes
+
+    def boundary_elements(self, boundary: Boundary) -> np.ndarray:
+        """return 0-based element IDs anchored to the clamped boundary nodes."""
+        if boundary.box_min_mm is None:
+            return self.face_elements(boundary.fixed_face)
+        bnodes = self.boundary_nodes(boundary)
+        # require an element face (4 nodes) inside the clamped patch on fixed_face
+        face_elems = self.face_elements(boundary.fixed_face)
+        hit_counts = np.isin(self.elem_nodes[face_elems], bnodes).sum(axis=1)
+        sel = face_elems[hit_counts >= 4]
+        if len(sel) == 0:
+            sel = face_elems[hit_counts >= 1]
+        return sel
+
+    def region_nodes_and_weights(
+        self,
+        face: str,
+        region: str,
+        box_min_mm: tuple[float, float, float] | None = None,
+        box_max_mm: tuple[float, float, float] | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
         """return (node_ids, normalized_weights) for distributing a total load over a face region."""
         nodes = self.face_nodes(face)
+        if box_min_mm is not None and box_max_mm is not None:
+            coords = self.node_coords[nodes]
+            lo = np.asarray(box_min_mm, dtype=np.float64) - 1e-6
+            hi = np.asarray(box_max_mm, dtype=np.float64) + 1e-6
+            keep = np.all((coords >= lo) & (coords <= hi), axis=1)
+            nodes = nodes[keep]
+            if len(nodes) == 0:
+                raise ValueError(f"no nodes selected for face={face!r} inside load box")
+            weights = np.ones(len(nodes), dtype=np.float64)
+            return nodes, weights / np.sum(weights)
+
         ijk = self.node_ijk[nodes]
 
         # pick the two in-plane axes (u, v) and their grid max indices

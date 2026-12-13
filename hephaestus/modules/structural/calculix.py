@@ -255,6 +255,8 @@ def run_ccx_subset(
     fixed_face: str,
     f_global: np.ndarray,
     tip_face: str,
+    fixed_nodes_0: np.ndarray | None = None,
+    tip_nodes_0: np.ndarray | None = None,
 ) -> SubsetCCXResult:
     """run CalculiX on ONLY the active solid voxels (zero 1e-9 void elements) as a true physics audit."""
     from hephaestus.modules.structural.element import von_mises
@@ -269,12 +271,12 @@ def run_ccx_subset(
     remap = np.full(grid.n_nodes, -1, dtype=np.int64)
     remap[active_nodes] = np.arange(len(active_nodes), dtype=np.int64)
 
-    fixed_orig = grid.face_nodes(fixed_face)
+    fixed_orig = grid.face_nodes(fixed_face) if fixed_nodes_0 is None else fixed_nodes_0
     fixed_sub = remap[fixed_orig[remap[fixed_orig] >= 0]]
     if len(fixed_sub) == 0:
         raise CalculiXError("no active solid nodes on fixed_face for CalculiX verify")
 
-    tip_orig = grid.face_nodes(tip_face)
+    tip_orig = grid.face_nodes(tip_face) if tip_nodes_0 is None else tip_nodes_0
     tip_sub = remap[tip_orig[remap[tip_orig] >= 0]]
     if len(tip_sub) == 0:
         raise CalculiXError("no active solid nodes on tip_face for CalculiX verify")

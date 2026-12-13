@@ -12,6 +12,8 @@ VALID_FACES = frozenset({"x_min", "x_max", "y_min", "y_max", "z_min", "z_max"})
 VALID_LOAD_REGIONS = frozenset({"full_face", "bottom_edge", "mid_line"})
 VALID_AXES = frozenset({"x", "y", "z"})
 VALID_BUILD_DIRS = frozenset({"+x", "-x", "+y", "-y", "+z", "-z"})
+VALID_OPTIMIZERS = frozenset({"auto", "oc", "mma"})
+VALID_OBJECTIVES = frozenset({"min_compliance", "min_mass"})
 
 
 class SpecError(ValueError):
@@ -40,6 +42,8 @@ class Material:
 @dataclass(frozen=True)
 class Boundary:
     fixed_face: str
+    box_min_mm: tuple[float, float, float] | None = None
+    box_max_mm: tuple[float, float, float] | None = None
 
 
 @dataclass(frozen=True)
@@ -49,6 +53,8 @@ class LoadCase:
     region: str
     force_n: tuple[float, float, float]
     weight: float = 1.0
+    box_min_mm: tuple[float, float, float] | None = None
+    box_max_mm: tuple[float, float, float] | None = None
 
 
 @dataclass(frozen=True)
@@ -74,6 +80,16 @@ class OptimizeConfig:
     tol: float
     symmetry: tuple[str, ...] = ()
     am_overhang_axis: str | None = None
+    optimizer: str = "oc"
+    objective: str = "min_compliance"
+    max_stress_mpa: float | None = None
+    target_safety_factor: float | None = None
+    stress_p_norm: float = 8.0
+    stress_q_relax: float = 0.5
+
+    @property
+    def allowable_stress_mpa(self) -> float | None:
+        return self.max_stress_mpa
 
 
 @dataclass(frozen=True)
@@ -231,7 +247,15 @@ def load_spec(path: str | Path) -> Spec:
         raise SpecError(
             f"boundary.fixed_face must be one of {sorted(VALID_FACES)}, got {fixed_face!r}"
         )
-    boundary = Boundary(fixed_face=fixed_face)
+    bnd_bmin = _vec3(bnd_raw["box_min_mm"], "boundary.box_min_mm") if "box_min_mm" in bnd_raw else None
+    bnd_bmax = _vec3(bnd_raw["box_max_mm"], "boundary.box_max_mm") if "box_max_mm" in bnd_raw else None
+    if (bnd_bmin is None) != (bnd_bmax is None):
+        raise SpecError("boundary must set both box_min_mm and box_max_mm together")
+    if bnd_bmin is not None and bnd_bmax is not None:
+        for a, lo, hi in zip(("x", "y", "z"), bnd_bmin, bnd_bmax):
+            if lo > hi:
+                raise SpecError(f"boundary.box_min_mm.{a} ({lo}) must be <= box_max_mm.{a} ({hi})")
+    boundary = Boundary(fixed_face=fixed_face, box_min_mm=bnd_bmin, box_max_mm=bnd_bmax)
 
     loads_raw = raw.get("loads")
     if not isinstance(loads_raw, list) or not loads_raw:
@@ -260,12 +284,38 @@ def load_spec(path: str | Path) -> Spec:
         if (fx * fx + fy * fy + fz * fz) == 0.0:
             raise SpecError(f"loads[{i}].force_n cannot be [0, 0, 0]")
         weight = _pos_float(item.get("weight", 1.0), f"loads[{i}].weight")
-        loads.append(LoadCase(name=lname, face=face, region=region, force_n=(fx, fy, fz), weight=weight))
+        lc_bmin = _vec3(item["box_min_mm"], f"loads[{i}].box_min_mm") if "box_min_mm" in item else None
+        lc_bmax = _vec3(item["box_max_mm"], f"loads[{i}].box_max_mm") if "box_max_mm" in item else None
+        if (lc_bmin is None) != (lc_bmax is None):
+            raise SpecError(f"loads[{i}] must set both box_min_mm and box_max_mm together")
+        if lc_bmin is not None and lc_bmax is not None:
+            for a, lo, hi in zip(("x", "y", "z"), lc_bmin, lc_bmax):
+                if lo > hi:
+                    raise SpecError(f"loads[{i}].box_min_mm.{a} ({lo}) must be <= box_max_mm.{a} ({hi})")
+        loads.append(
+            LoadCase(
+                name=lname,
+                face=face,
+                region=region,
+                force_n=(fx, fy, fz),
+                weight=weight,
+                box_min_mm=lc_bmin,
+                box_max_mm=lc_bmax,
+            )
+        )
 
     opt_raw = _require_section(raw, "optimize")
-    vf = _pos_float(opt_raw.get("volume_fraction"), "optimize.volume_fraction")
-    if vf >= 1.0:
-        raise SpecError(f"optimize.volume_fraction must be < 1.0, got {vf}")
+    objective = str(opt_raw.get("objective", "min_compliance")).strip()
+    if objective not in VALID_OBJECTIVES:
+        raise SpecError(
+            f"optimize.objective must be one of {sorted(VALID_OBJECTIVES)}, got {objective!r}"
+        )
+    if objective == "min_mass" and "volume_fraction" not in opt_raw:
+        vf = 0.5
+    else:
+        vf = _pos_float(opt_raw.get("volume_fraction"), "optimize.volume_fraction")
+        if vf >= 1.0:
+            raise SpecError(f"optimize.volume_fraction must be < 1.0, got {vf}")
     min_thick = _pos_float(opt_raw.get("min_thickness_mm"), "optimize.min_thickness_mm")
 
     p_sched = opt_raw.get("penalty_schedule", [1.0, 2.0, 3.0])
@@ -311,6 +361,39 @@ def load_spec(path: str | Path) -> Spec:
                 f"optimize.am_overhang_axis must be in {sorted(VALID_BUILD_DIRS)}, got {am_axis!r}"
             )
 
+    max_stress: float | None = None
+    if "max_stress_mpa" in opt_raw:
+        max_stress = _pos_float(opt_raw["max_stress_mpa"], "optimize.max_stress_mpa")
+    target_sf: float | None = None
+    if "target_safety_factor" in opt_raw:
+        target_sf = _pos_float(opt_raw["target_safety_factor"], "optimize.target_safety_factor")
+        sf_stress = yield_mpa / target_sf
+        max_stress = sf_stress if max_stress is None else min(max_stress, sf_stress)
+
+    if objective == "min_mass" and max_stress is None:
+        raise SpecError(
+            "optimize.objective='min_mass' requires optimize.max_stress_mpa or optimize.target_safety_factor"
+        )
+
+    opt_mode_raw = str(opt_raw.get("optimizer", "auto")).strip()
+    if opt_mode_raw not in VALID_OPTIMIZERS:
+        raise SpecError(
+            f"optimize.optimizer must be one of {sorted(VALID_OPTIMIZERS)}, got {opt_mode_raw!r}"
+        )
+    if opt_mode_raw == "auto":
+        opt_mode = "mma" if (max_stress is not None or objective == "min_mass") else "oc"
+    else:
+        opt_mode = opt_mode_raw
+    if opt_mode == "oc" and (max_stress is not None or objective == "min_mass"):
+        raise SpecError("OC optimizer only supports min_compliance without stress constraints; use optimizer='mma'")
+
+    p_norm = _pos_float(opt_raw.get("stress_p_norm", 8.0), "optimize.stress_p_norm")
+    if p_norm < 2.0:
+        raise SpecError(f"optimize.stress_p_norm must be >= 2.0, got {p_norm}")
+    q_relax = _pos_float(opt_raw.get("stress_q_relax", 0.5), "optimize.stress_q_relax")
+    if q_relax > 1.0:
+        raise SpecError(f"optimize.stress_q_relax must be <= 1.0, got {q_relax}")
+
     optimize = OptimizeConfig(
         volume_fraction=vf,
         min_thickness_mm=min_thick,
@@ -321,6 +404,12 @@ def load_spec(path: str | Path) -> Spec:
         tol=tol,
         symmetry=tuple(sym_axes),
         am_overhang_axis=am_axis,
+        optimizer=opt_mode,
+        objective=objective,
+        max_stress_mpa=max_stress,
+        target_safety_factor=target_sf,
+        stress_p_norm=p_norm,
+        stress_q_relax=q_relax,
     )
 
     exp_raw = _require_section(raw, "export")

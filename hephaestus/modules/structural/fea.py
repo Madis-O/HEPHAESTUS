@@ -12,7 +12,7 @@ from scipy import sparse
 from scipy.sparse import linalg as spla
 
 from hephaestus.core.grid import VoxelGrid
-from hephaestus.core.spec import LoadCase
+from hephaestus.core.spec import Boundary, LoadCase
 from hephaestus.modules.structural.element import stiffness_matrix_unit
 from hephaestus.modules.structural.mgcg import MGCGSolver
 
@@ -45,9 +45,8 @@ class PreconditionerCache:
         self.age = 0
 
 
-def fixed_dofs_for_face(grid: VoxelGrid, fixed_face: str) -> np.ndarray:
-    """clamp all 3 translational DOFs (ux, uy, uz) on every node of fixed_face."""
-    nodes = grid.face_nodes(fixed_face)
+def fixed_dofs_for_nodes(nodes: np.ndarray) -> np.ndarray:
+    """clamp all 3 translational DOFs (ux, uy, uz) on a given node array."""
     dofs = np.empty(3 * len(nodes), dtype=np.int64)
     dofs[0::3] = 3 * nodes
     dofs[1::3] = 3 * nodes + 1
@@ -56,9 +55,21 @@ def fixed_dofs_for_face(grid: VoxelGrid, fixed_face: str) -> np.ndarray:
     return dofs
 
 
+def fixed_dofs_for_face(grid: VoxelGrid, fixed_face: str) -> np.ndarray:
+    """clamp all 3 translational DOFs (ux, uy, uz) on every node of fixed_face."""
+    return fixed_dofs_for_nodes(grid.face_nodes(fixed_face))
+
+
+def fixed_dofs_for_boundary(grid: VoxelGrid, boundary: Boundary) -> np.ndarray:
+    """clamp all 3 translational DOFs on boundary nodes (supports partial box clamps)."""
+    return fixed_dofs_for_nodes(grid.boundary_nodes(boundary))
+
+
 def _single_load_vector(grid: VoxelGrid, lc: LoadCase) -> np.ndarray:
     f = np.zeros(grid.n_dof, dtype=np.float64)
-    nodes, weights = grid.region_nodes_and_weights(lc.face, lc.region)
+    nodes, weights = grid.region_nodes_and_weights(
+        lc.face, lc.region, lc.box_min_mm, lc.box_max_mm
+    )
     fx, fy, fz = lc.force_n
     f[3 * nodes + 0] = weights * fx
     f[3 * nodes + 1] = weights * fy
@@ -110,6 +121,7 @@ class FEASolver:
         self._ke_flat = self.ke_unit.ravel()
         self._rbm = _rigid_body_modes(grid.node_coords)
         self._mgcg_cache: dict[bytes, MGCGSolver] = {}
+        self._direct_cache: tuple[np.ndarray, bytes, object] | None = None
 
         # prebuild global COO row/col indices for every 24x24 entry of every element
         dofs = grid.elem_dofs  # (n_elem, 24)
@@ -155,6 +167,7 @@ class FEASolver:
         u0_list: list[np.ndarray] | None = None,
         rtol: float = 1e-7,
         precond_cache: PreconditionerCache | None = None,
+        require_positive_compliance: bool = True,
     ) -> list[FEAResult]:
         """solve K u_k = f_k for all load cases using ONE assembly and ONE setup/factorization."""
         t_all = time.perf_counter()
@@ -201,7 +214,7 @@ class FEASolver:
                         break
                     elem_ce = mg.elem_ce(u)
                     comp = float(np.dot(f, u))
-                    if comp <= 0.0 or not np.isfinite(comp):
+                    if not np.isfinite(comp) or (require_positive_compliance and comp <= 0.0):
                         raise SolverError(f"bogus compliance={comp!r} on load {k}")
                     mg_results.append(
                         FEAResult(
@@ -224,18 +237,43 @@ class FEASolver:
         results: list[FEAResult] = []
 
         if mode == "direct":
-            K_ff = K[free_dofs, :][:, free_dofs].tocsc()
-            lu = spla.splu(K_ff)
+            fix_key = fixed_dofs.tobytes()
+            if (
+                self._direct_cache is not None
+                and self._direct_cache[1] == fix_key
+                and np.array_equal(self._direct_cache[0], E_elem)
+            ):
+                lu = self._direct_cache[2]
+                K_ff = None
+            else:
+                K_ff = K[free_dofs, :][:, free_dofs].tocsc()
+                lu = spla.splu(K_ff)
+                self._direct_cache = (E_elem.copy(), fix_key, lu)
+
             solver_used = "direct(splu)"
             for k, f in enumerate(load_vectors):
                 t_k = time.perf_counter() if k > 0 else t_all
                 f_f = f[free_dofs]
                 f_norm = float(np.linalg.norm(f_f))
                 if f_norm == 0.0:
+                    if not require_positive_compliance:
+                        results.append(
+                            FEAResult(
+                                u=np.zeros(self.grid.n_dof, dtype=np.float64),
+                                compliance=0.0,
+                                elem_ce=np.zeros(self.grid.n_elem, dtype=np.float64),
+                                solver_used=solver_used,
+                                solve_time_s=time.perf_counter() - t_k,
+                                rel_residual=0.0,
+                            )
+                        )
+                        continue
                     raise SolverError(f"load {k} has zero free-DOF force (load fell on clamp?)")
                 u_f = lu.solve(f_f)
                 if np.any(~np.isfinite(u_f)):
                     raise SolverError(f"{solver_used} returned NaN/Inf displacements")
+                if K_ff is None:
+                    K_ff = K[free_dofs, :][:, free_dofs].tocsc()
                 rel_res = float(np.linalg.norm(K_ff @ u_f - f_f) / f_norm)
                 if not np.isfinite(rel_res) or rel_res > 1e-5:
                     raise SolverError(f"{solver_used} residual too high: {rel_res:.3e} > 1e-5")
@@ -245,7 +283,7 @@ class FEASolver:
                 u_elem = u[self.grid.elem_dofs]
                 elem_ce = np.einsum("ei,ei->e", u_elem, u_elem @ self.ke_unit)
                 comp = float(np.dot(f, u))
-                if comp <= 0.0 or not np.isfinite(comp):
+                if not np.isfinite(comp) or (require_positive_compliance and comp <= 0.0):
                     raise SolverError(f"bogus compliance={comp!r} on load {k}")
                 results.append(
                     FEAResult(
@@ -327,7 +365,7 @@ class FEASolver:
             u_elem = u[self.grid.elem_dofs]
             elem_ce = np.einsum("ei,ei->e", u_elem, u_elem @ self.ke_unit)
             comp = float(np.dot(f, u))
-            if comp <= 0.0 or not np.isfinite(comp):
+            if not np.isfinite(comp) or (require_positive_compliance and comp <= 0.0):
                 raise SolverError(f"bogus compliance={comp!r} on load {k}")
 
             results.append(
@@ -366,3 +404,21 @@ class FEASolver:
             u0_list=u0_list,
             rtol=rtol,
         )[0]
+
+    def solve_rhs(
+        self,
+        E_elem: np.ndarray,
+        rhs: np.ndarray,
+        fixed_dofs: np.ndarray,
+        solver: str = "auto",
+        rtol: float = 1e-7,
+    ) -> np.ndarray:
+        """solve K x = rhs for arbitrary RHS (e.g. adjoint sensitivity systems)."""
+        return self.solve_many(
+            E_elem=E_elem,
+            load_vectors=[rhs],
+            fixed_dofs=fixed_dofs,
+            solver=solver,
+            rtol=rtol,
+            require_positive_compliance=False,
+        )[0].u
