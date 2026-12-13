@@ -1,9 +1,10 @@
 #run_bench.py  reproducible torture benchmark for HEPHAESTUS
-# measures 3D solver scaling (1.5k -> 49k voxels) + full gated runs on all specs.
+# measures C99/OpenMP MGCG scaling (1.5k -> 96k voxels / 312k DOFs) + full spec pipelines.
 
 from __future__ import annotations
 
 from pathlib import Path
+import resource
 import time
 
 import numpy as np
@@ -12,6 +13,7 @@ from hephaestus.core.card import print_card
 from hephaestus.core.grid import VoxelGrid
 from hephaestus.core.spec import LoadCase, load_spec
 from hephaestus.core.stl import export_watertight_stl
+from hephaestus.modules.structural.am_filter import audit_overhang_45deg
 from hephaestus.modules.structural.fea import FEASolver, build_load_vector, fixed_dofs_for_face
 from hephaestus.modules.structural.gate import run_validation_gate
 from hephaestus.modules.structural.simp import run_simp
@@ -19,14 +21,15 @@ from hephaestus.modules.structural.verify import verify_optimized_with_calculix
 
 
 def bench_solver_scaling() -> None:
-    print("=== solver scaling (1e-9 SIMP shell contrast, BSR3+RBM AMG) ===")
+    print("=== matrix-free C99/OpenMP MGCG scaling (1e-9 SIMP shell contrast) ===")
     cases = [
-        ("1.5k vox (30x10x5)", 30, 10, 5, 4.0),
-        ("12k  vox (60x20x10)", 60, 20, 10, 2.0),
-        ("49k  vox (96x32x16)", 96, 32, 16, 1.25),
+        ("1.5k vox (30x10x5)", 30, 10, 5, 4.0, "amg"),
+        ("12k  vox (60x20x10)", 60, 20, 10, 2.0, "mgcg"),
+        ("49k  vox (96x32x16)", 96, 32, 16, 1.25, "mgcg"),
+        ("96k  vox (120x40x20)", 120, 40, 20, 1.0, "mgcg"),
     ]
     loads = (LoadCase(name="tip", face="x_max", region="full_face", force_n=(0.0, -1000.0, 0.0)),)
-    for label, nx, ny, nz, h in cases:
+    for label, nx, ny, nz, h, mode in cases:
         grid = VoxelGrid(nx, ny, nz, h)
         fea = FEASolver(grid, 0.33)
         fix = fixed_dofs_for_face(grid, "x_min")
@@ -39,9 +42,10 @@ def bench_solver_scaling() -> None:
             | (ijk[:, 1] >= ny - max(1, ny // 8))
         )
         E_elem = np.where(solid, 68900.0, 1e-9 * 68900.0)
-        res = fea.solve(E_elem, f, fix, solver="amg", rtol=1e-6)
+        res = fea.solve(E_elem, f, fix, solver=mode, rtol=1e-6)
+        rss_mb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1024 * 1024)
         print(
-            f"  {label:22s} | {grid.n_dof:6d} DOFs | {res.solve_time_s:5.3f}s | res={res.rel_residual:.2e}"
+            f"  {label:22s} | {grid.n_dof:6d} DOFs | {res.solve_time_s:5.3f}s | {res.solver_used:14s} | rss={rss_mb:5.0f} MB"
         )
     print()
 
@@ -50,6 +54,7 @@ def bench_specs() -> None:
     root = Path(__file__).resolve().parents[1]
     specs = [
         ("specs/cantilever.toml", True),
+        ("specs/cantilever_am.toml", True),
         ("specs/bracket_multiload.toml", True),
         ("specs/cantilever_2mm.toml", False),
     ]
@@ -69,11 +74,15 @@ def bench_specs() -> None:
         stl = export_watertight_stl(
             simp_res.rho_phys, grid, root / spec.export.stl_path, spec.export.max_volume_drift_pct
         )
+        oh_str = ""
+        if spec.optimize.am_overhang_axis:
+            bad, _ = audit_overhang_45deg(simp_res.rho_phys, grid, spec.optimize.am_overhang_axis)
+            oh_str = f", oh45_bad={bad}"
         wall = time.perf_counter() - t0
         print_card(
             tag="DONE",
             title=f"bench {spec.name} ({ds.nx}x{ds.ny}x{ds.nz} = {grid.n_elem} vox)",
-            tldr=f"wall={wall:.2f}s, M_nd={simp_res.greyness_mnd_pct:.2f}%, ccx_gap={ver.disp_gap_pct:.2f}%, drift={stl.volume_drift_pct:.3f}%",
+            tldr=f"wall={wall:.2f}s, M_nd={simp_res.greyness_mnd_pct:.2f}%, ccx_gap={ver.disp_gap_pct:.2f}%, drift={stl.volume_drift_pct:.3f}%{oh_str}",
             fields=[
                 ("pre gate", gate_str),
                 ("simp", f"{simp_res.total_iters} iters in {simp_res.runtime_s:.2f}s | eff={simp_res.stiffness_efficiency:.2f}x/gram"),
