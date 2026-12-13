@@ -1,0 +1,314 @@
+#api.py  clean Python engine API shared by CLI, MCP server, and future sweeps
+# bundles material presets, spec generator, instant preflight inspect, validation, topopt, and STL audit.
+
+from __future__ import annotations
+
+from dataclasses import asdict
+from pathlib import Path
+import platform
+import os
+import sys
+from typing import Any
+
+import numpy as np
+import pyamg
+import scipy
+import skimage
+
+from hephaestus import __version__
+from hephaestus.core.grid import VoxelGrid
+from hephaestus.core.spec import SpecError, load_spec
+from hephaestus.core.stl import audit_stl_file, export_watertight_stl
+from hephaestus.modules.structural.calculix import ccx_version, find_ccx, has_ccx
+from hephaestus.modules.structural.fea import FEASolver
+from hephaestus.modules.structural.gate import run_validation_gate
+from hephaestus.modules.structural.mgcg import mgcg_status
+from hephaestus.modules.structural.simp import _build_passive_masks, run_simp
+from hephaestus.modules.structural.verify import verify_optimized_with_calculix
+
+# standard engineering material presets (units: MPa, Poisson ratio dimensionless)
+MATERIALS: dict[str, dict[str, Any]] = {
+    "Al6061-T6": {"E_mpa": 68900.0, "nu": 0.33, "yield_mpa": 276.0, "note": "6061-T6 aluminum"},
+    "Al7075-T6": {"E_mpa": 71700.0, "nu": 0.33, "yield_mpa": 503.0, "note": "7075-T6 aerospace aluminum"},
+    "Ti6Al4V": {"E_mpa": 113800.0, "nu": 0.34, "yield_mpa": 880.0, "note": "Grade 5 titanium (DMLS/LPBF)"},
+    "SS316L": {"E_mpa": 193000.0, "nu": 0.30, "yield_mpa": 290.0, "note": "316L stainless steel"},
+    "PLA": {"E_mpa": 3500.0, "nu": 0.36, "yield_mpa": 50.0, "note": "FDM PLA"},
+    "PETG": {"E_mpa": 2100.0, "nu": 0.38, "yield_mpa": 45.0, "note": "FDM PETG"},
+    "CF-Nylon": {"E_mpa": 7500.0, "nu": 0.35, "yield_mpa": 95.0, "note": "carbon-fiber reinforced PA12"},
+}
+
+PRESET_DESCRIPTIONS: dict[str, str] = {
+    "cantilever": "classic 120x40x20 mm cantilever beam (4 mm voxels, fast sanity check)",
+    "cantilever_am": "45-deg self-supporting AM cantilever (+y build plate, Z-symmetry, 0 supports)",
+    "bracket_multiload": "80x60x20 mm bracket with 2 opposing loads + 24 mm keep-out bore",
+    "l_bracket": "80x80x12 mm L-bracket with sharp inner corner + stress-constrained MMA",
+    "mac_leg": "160x40x16 mm robot leg link with 2 Z bearing bores + 2 loads + min-mass SF",
+}
+
+
+def doctor() -> dict[str, Any]:
+    """report platform, Python/C99 OpenMP MGCG readiness, and CalculiX availability."""
+    ccx_path: str | None = None
+    try:
+        ccx_path = str(find_ccx())
+    except Exception:
+        ccx_path = None
+
+    return {
+        "version": __version__,
+        "os": platform.system(),
+        "machine": platform.machine(),
+        "python": platform.python_version(),
+        "cpus": os.cpu_count() or 1,
+        "deps": {
+            "numpy": np.__version__,
+            "scipy": scipy.__version__,
+            "pyamg": pyamg.__version__,
+            "scikit_image": skimage.__version__,
+        },
+        "mgcg": mgcg_status(),
+        "calculix": {
+            "available": has_ccx(),
+            "path": ccx_path,
+            "version": ccx_version(),
+        },
+    }
+
+
+def list_presets() -> dict[str, Any]:
+    """list built-in geometry presets and material datasheet presets."""
+    return {
+        "presets": dict(PRESET_DESCRIPTIONS),
+        "materials": dict(MATERIALS),
+    }
+
+
+def _material_block(material_name: str) -> str:
+    if material_name not in MATERIALS:
+        raise SpecError(
+            f"unknown material {material_name!r}. available: {', '.join(sorted(MATERIALS))}"
+        )
+    m = MATERIALS[material_name]
+    return (
+        "[material]\n"
+        f'name = "{material_name}"\n'
+        f"E_mpa = {m['E_mpa']}\n"
+        f"nu = {m['nu']}\n"
+        f"yield_mpa = {m['yield_mpa']}\n"
+    )
+
+
+def _render_preset_toml(
+    preset: str,
+    material: str,
+    stl_out: str,
+    overrides: dict[str, Any] | None = None,
+) -> str:
+    ov = overrides or {}
+    if preset not in PRESET_DESCRIPTIONS:
+        raise SpecError(
+            f"unknown preset {preset!r}. available: {', '.join(sorted(PRESET_DESCRIPTIONS))}"
+        )
+
+    mat_toml = _material_block(material)
+
+    if preset == "cantilever":
+        L = float(ov.get("length_mm", 120.0))
+        H = float(ov.get("height_mm", 40.0))
+        W = float(ov.get("width_mm", 20.0))
+        vox = float(ov.get("voxel_mm", 4.0))
+        vf = float(ov.get("volume_fraction", 0.35))
+        min_t = float(ov.get("min_thickness_mm", max(2.0 * vox, 8.0)))
+        fy = float(ov.get("force_y_n", -1000.0))
+        sym = ov.get("symmetry", [])
+        am = ov.get("am_overhang_axis")
+        opt_extra = ""
+        if sym:
+            opt_extra += f"symmetry = {sym!r}\n".replace("'", '"')
+        if am:
+            opt_extra += f'am_overhang_axis = "{am}"\n'
+        return (
+            f'[meta]\nname = "cantilever"\n\n'
+            f"[design_space]\nlength_mm = {L}\nheight_mm = {H}\nwidth_mm = {W}\nvoxel_mm = {vox}\n\n"
+            f"{mat_toml}\n"
+            f'[boundary]\nfixed_face = "x_min"\n\n'
+            f'[[loads]]\nname = "tip_down"\nface = "x_max"\nregion = "full_face"\nforce_n = [0.0, {fy}, 0.0]\n\n'
+            f"[optimize]\nvolume_fraction = {vf}\nmin_thickness_mm = {min_t}\n"
+            f"penalty_schedule = [1.0, 2.0, 3.0]\nbeta_schedule = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0]\n"
+            f"max_iters_per_stage = 30\nmove_limit = 0.2\ntol = 0.01\n{opt_extra}\n"
+            f'[export]\nstl_path = "{stl_out}"\nmax_volume_drift_pct = 2.0\n'
+        )
+
+    if preset == "cantilever_am":
+        vf = float(ov.get("volume_fraction", 0.35))
+        vox = float(ov.get("voxel_mm", 4.0))
+        am = str(ov.get("am_overhang_axis", "+y"))
+        return (
+            f'[meta]\nname = "cantilever-am"\n\n'
+            f"[design_space]\nlength_mm = 120.0\nheight_mm = 40.0\nwidth_mm = 20.0\nvoxel_mm = {vox}\n\n"
+            f"{mat_toml}\n"
+            f'[boundary]\nfixed_face = "x_min"\n\n'
+            f'[[loads]]\nname = "tip_down"\nface = "x_max"\nregion = "bottom_edge"\nforce_n = [0.0, -1000.0, 0.0]\n\n'
+            f"[optimize]\nvolume_fraction = {vf}\nmin_thickness_mm = 8.0\n"
+            f"penalty_schedule = [1.0, 2.0, 3.0]\nbeta_schedule = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0]\n"
+            f'max_iters_per_stage = 30\nmove_limit = 0.2\ntol = 0.01\nsymmetry = ["z"]\nam_overhang_axis = "{am}"\n\n'
+            f'[export]\nstl_path = "{stl_out}"\nmax_volume_drift_pct = 2.0\n'
+        )
+
+    if preset == "bracket_multiload":
+        vf = float(ov.get("volume_fraction", 0.35))
+        return (
+            f'[meta]\nname = "bracket-multiload"\n\n'
+            f"[design_space]\nlength_mm = 80.0\nheight_mm = 60.0\nwidth_mm = 20.0\nvoxel_mm = 4.0\n\n"
+            f"{mat_toml}\n"
+            f'[boundary]\nfixed_face = "x_min"\n\n'
+            f'[[loads]]\nname = "up_shear"\nface = "x_max"\nregion = "full_face"\nforce_n = [400.0, 800.0, 0.0]\n\n'
+            f'[[loads]]\nname = "down_shear"\nface = "x_max"\nregion = "full_face"\nforce_n = [400.0, -800.0, 0.0]\n\n'
+            f'[[keep_out]]\nname = "clearance_bore"\nshape = "cylinder"\ncenter_mm = [40.0, 30.0, 10.0]\naxis = "z"\nradius_mm = 12.0\nlength_mm = 24.0\n\n'
+            f"[optimize]\nvolume_fraction = {vf}\nmin_thickness_mm = 8.0\n"
+            f"penalty_schedule = [1.0, 2.0, 3.0]\nbeta_schedule = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0]\n"
+            f"max_iters_per_stage = 30\nmove_limit = 0.2\ntol = 0.01\n\n"
+            f'[export]\nstl_path = "{stl_out}"\nmax_volume_drift_pct = 2.0\n'
+        )
+
+    if preset == "l_bracket":
+        vf = float(ov.get("volume_fraction", 0.35))
+        max_stress = float(ov.get("max_stress_mpa", 95.0))
+        return (
+            f'[meta]\nname = "l-bracket-stress"\n\n'
+            f"[design_space]\nlength_mm = 80.0\nheight_mm = 80.0\nwidth_mm = 12.0\nvoxel_mm = 4.0\n\n"
+            f"{mat_toml}\n"
+            f'[boundary]\nfixed_face = "y_max"\nbox_min_mm = [0.0, 80.0, 0.0]\nbox_max_mm = [28.0, 80.0, 12.0]\n\n'
+            f'[[loads]]\nname = "tip_down"\nface = "x_max"\nregion = "full_face"\nbox_min_mm = [80.0, 16.0, 0.0]\nbox_max_mm = [80.0, 28.0, 12.0]\nforce_n = [0.0, -2500.0, 0.0]\n\n'
+            f'[[keep_out]]\nname = "l_cutout"\nshape = "box"\nmin_mm = [32.0, 32.0, 0.0]\nmax_mm = [80.0, 80.0, 12.0]\n\n'
+            f'[optimize]\noptimizer = "mma"\nobjective = "min_compliance"\nvolume_fraction = {vf}\n'
+            f"min_thickness_mm = 8.0\nmax_stress_mpa = {max_stress}\nstress_p_norm = 8.0\nstress_q_relax = 0.5\n"
+            f"penalty_schedule = [1.0, 2.0, 3.0]\nbeta_schedule = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0]\n"
+            f'max_iters_per_stage = 35\nmove_limit = 0.2\ntol = 0.01\nsymmetry = ["z"]\n\n'
+            f'[export]\nstl_path = "{stl_out}"\nmax_volume_drift_pct = 2.0\n'
+        )
+
+    # preset == "mac_leg"
+    sf = float(ov.get("target_safety_factor", 4.0))
+    return (
+        f'[meta]\nname = "mac-leg-link"\n\n'
+        f"[design_space]\nlength_mm = 160.0\nheight_mm = 40.0\nwidth_mm = 16.0\nvoxel_mm = 4.0\n\n"
+        f"{mat_toml}\n"
+        f'[boundary]\nfixed_face = "x_min"\n\n'
+        f'[[loads]]\nname = "stance_impact"\nface = "x_max"\nregion = "full_face"\nforce_n = [0.0, -1500.0, 0.0]\n\n'
+        f'[[loads]]\nname = "trot_brake"\nface = "x_max"\nregion = "full_face"\nforce_n = [-1000.0, -800.0, 0.0]\n\n'
+        f'[[keep_out]]\nname = "hip_bore"\nshape = "cylinder"\ncenter_mm = [20.0, 20.0, 8.0]\naxis = "z"\nradius_mm = 6.0\nlength_mm = 20.0\n\n'
+        f'[[keep_out]]\nname = "knee_bore"\nshape = "cylinder"\ncenter_mm = [140.0, 20.0, 8.0]\naxis = "z"\nradius_mm = 6.0\nlength_mm = 20.0\n\n'
+        f'[[keep_in]]\nname = "hip_clevis"\nshape = "box"\nmin_mm = [0.0, 8.0, 0.0]\nmax_mm = [12.0, 32.0, 16.0]\n\n'
+        f'[[keep_in]]\nname = "knee_clevis"\nshape = "box"\nmin_mm = [148.0, 8.0, 0.0]\nmax_mm = [160.0, 32.0, 16.0]\n\n'
+        f'[optimize]\noptimizer = "mma"\nobjective = "min_mass"\ntarget_safety_factor = {sf}\n'
+        f"min_thickness_mm = 8.0\nstress_p_norm = 8.0\nstress_q_relax = 0.5\n"
+        f"penalty_schedule = [1.0, 2.0, 3.0]\nbeta_schedule = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0]\n"
+        f'max_iters_per_stage = 35\nmove_limit = 0.2\ntol = 0.01\nsymmetry = ["z"]\n\n'
+        f'[export]\nstl_path = "{stl_out}"\nmax_volume_drift_pct = 2.0\n'
+    )
+
+
+def init_spec(
+    preset: str,
+    out_path: str | Path,
+    material: str = "Al6061-T6",
+    overrides: dict[str, Any] | None = None,
+) -> Path:
+    """generate a validated TOML spec file from a preset + material."""
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    stl_out = f"out/{out.stem}.stl"
+    text = _render_preset_toml(preset, material, stl_out, overrides)
+    out.write_text(text, encoding="utf-8")
+    # validate immediately so any bogus override fails loud before returning
+    load_spec(out)
+    return out
+
+
+def inspect_spec(spec_path: str | Path) -> dict[str, Any]:
+    """instant preflight check: dims, DOFs, solver choice, passive fractions, and RAM estimate."""
+    spec = load_spec(spec_path)
+    ds = spec.design_space
+    grid = VoxelGrid(ds.nx, ds.ny, ds.nz, ds.voxel_mm)
+    passive_solid, passive_void, _, _, _ = _build_passive_masks(grid, spec)
+    n_free = grid.n_dof - 3 * len(grid.boundary_nodes(spec.boundary))
+    mg = mgcg_status()
+
+    if n_free <= FEASolver.DIRECT_DOF_CUTOFF:
+        solver_choice = "direct(splu)"
+        est_ram_mb = round(max(40.0, n_free * 0.018), 1)
+    elif mg["available"]:
+        solver_choice = "mgcg(c99+omp)" if mg["openmp_enabled"] else "mgcg(c99)"
+        est_ram_mb = round(max(60.0, grid.n_elem * 0.008), 1)
+    else:
+        solver_choice = "amg+bsr3"
+        est_ram_mb = round(max(60.0, grid.n_elem * 0.016), 1)
+
+    return {
+        "name": spec.name,
+        "spec_path": str(spec.source_path),
+        "grid": f"{ds.nx}x{ds.ny}x{ds.nz}",
+        "dimensions_mm": [ds.length_mm, ds.height_mm, ds.width_mm],
+        "voxel_mm": ds.voxel_mm,
+        "n_elems": grid.n_elem,
+        "n_dofs": grid.n_dof,
+        "n_free_dofs": n_free,
+        "auto_solver": solver_choice,
+        "est_ram_mb": est_ram_mb,
+        "material": {
+            "name": spec.material.name,
+            "E_mpa": spec.material.E_mpa,
+            "nu": spec.material.nu,
+            "yield_mpa": spec.material.yield_mpa,
+        },
+        "n_loads": len(spec.loads),
+        "passive_solid_pct": round(float(np.mean(passive_solid)) * 100.0, 2),
+        "passive_void_pct": round(float(np.mean(passive_void)) * 100.0, 2),
+        "optimizer": spec.optimize.optimizer,
+        "objective": spec.optimize.objective,
+        "volume_fraction": spec.optimize.volume_fraction,
+        "allowable_stress_mpa": spec.optimize.allowable_stress_mpa,
+        "am_overhang_axis": spec.optimize.am_overhang_axis,
+        "symmetry": list(spec.optimize.symmetry),
+        "stl_path": str(spec.export.stl_path),
+    }
+
+
+def validate_spec(spec_path: str | Path) -> dict[str, Any]:
+    """run the CalculiX C3D8 + Euler-Bernoulli validation gate and return a dict."""
+    spec = load_spec(spec_path)
+    report = run_validation_gate(spec)
+    return {"spec": spec.name, "gate": asdict(report)}
+
+
+def run_spec(
+    spec_path: str | Path, skip_gate: bool = False, skip_verify: bool = False
+) -> dict[str, Any]:
+    """run full pipeline (optional gate -> SIMP -> optional solid ccx verify -> watertight STL)."""
+    spec = load_spec(spec_path)
+    gate_report = None if skip_gate else run_validation_gate(spec)
+    simp_res = run_simp(spec)
+    ds = spec.design_space
+    grid = VoxelGrid(ds.nx, ds.ny, ds.nz, ds.voxel_mm)
+    ver_report = None if skip_verify else verify_optimized_with_calculix(spec, grid, simp_res)
+    stl_audit = export_watertight_stl(
+        rho_phys=simp_res.rho_phys,
+        grid=grid,
+        stl_path=spec.export.stl_path,
+        max_volume_drift_pct=spec.export.max_volume_drift_pct,
+    )
+    stl_dict = asdict(stl_audit)
+    stl_dict["stl_path"] = str(stl_audit.stl_path)
+    return {
+        "spec": spec.name,
+        "gate": None if gate_report is None else asdict(gate_report),
+        "simp": {k: v for k, v in asdict(simp_res).items() if k != "rho_phys"},
+        "verify": None if ver_report is None else asdict(ver_report),
+        "stl": stl_dict,
+    }
+
+
+def audit_stl(stl_path: str | Path) -> dict[str, Any]:
+    """audit any binary STL file on disk."""
+    return audit_stl_file(stl_path)

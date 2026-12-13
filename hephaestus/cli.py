@@ -1,18 +1,19 @@
 #cli.py  thin CLI wrapper around the hephaestus engine
-# parses args, runs gated workflows, and prints TYTO-style aligned cards (or JSON for sweeps).
+# parses args, runs workflows, and prints pure-ASCII TYTO-style aligned cards (or JSON for sweeps).
 
 from __future__ import annotations
 
 import argparse
 from dataclasses import asdict
-import sys
+from pathlib import Path
 from typing import Sequence
 
-from hephaestus import __version__
+from hephaestus import __version__, api
 from hephaestus.core.card import emit_json, print_card
 from hephaestus.core.grid import VoxelGrid
 from hephaestus.core.spec import SpecError, load_spec
 from hephaestus.core.stl import MeshAuditError, STLAudit, export_watertight_stl
+from hephaestus.mcp_server import print_mcp_config, serve_stdio
 from hephaestus.modules.structural.calculix import CalculiXError
 from hephaestus.modules.structural.fea import SolverError
 from hephaestus.modules.structural.gate import GateReport, ValidationGateError, run_validation_gate
@@ -22,6 +23,16 @@ from hephaestus.modules.structural.verify import (
     PostVerifyReport,
     verify_optimized_with_calculix,
 )
+
+HELP_EXAMPLES = """examples:
+  hephaestus doctor                                 check OS, C99/OpenMP MGCG, and CalculiX
+  hephaestus init cantilever -o specs/my_beam.toml  generate a starter spec from a preset
+  hephaestus inspect specs/cantilever.toml          instant preflight (DOFs, solver, RAM)
+  hephaestus validate specs/cantilever.toml         run CalculiX C3D8 + beam theory gate
+  hephaestus run specs/cantilever.toml              gate -> SIMP -> solid ccx verify -> STL
+  hephaestus audit out/cantilever.stl               verify binary STL has 0 leaks/bad winding
+  hephaestus mcp --print-config                     print Claude Code / Cursor MCP config
+"""
 
 
 def _print_gate_card(report: GateReport, spec_name: str) -> None:
@@ -37,21 +48,15 @@ def _print_gate_card(report: GateReport, spec_name: str) -> None:
             ("heph tip", f"{report.heph_tip_disp_mm:.6f} mm ({report.heph_runtime_s:.3f}s)"),
             ("ccx  tip", f"{report.ccx_tip_disp_mm:.6f} mm ({report.ccx_runtime_s:.3f}s)"),
             ("disp err", f"{report.disp_err_pct:.4f}%  (gate <= 2.0%)"),
-            ("vm   err", f"{report.vm_rel_err_pct:.4f}% rel / {report.vm_peak_norm_err_pct:.4f}% peak-norm ({report.interior_elem_count} interior elems, gate <= 5.0%)"),
+            (
+                "vm   err",
+                f"{report.vm_rel_err_pct:.4f}% rel / {report.vm_peak_norm_err_pct:.4f}% peak-norm "
+                f"({report.interior_elem_count} interior elems, gate <= 5.0%)",
+            ),
             ("amg  gap", f"{report.amg_parity_err:.2e}  (gate <= 1e-4)"),
             ("beam eb", beam_str),
         ],
     )
-
-
-def _cmd_validate(args: argparse.Namespace) -> int:
-    spec = load_spec(args.spec)
-    report = run_validation_gate(spec)
-    if args.json:
-        emit_json({"gate": asdict(report)})
-    else:
-        _print_gate_card(report, spec.name)
-    return 0
 
 
 def _print_simp_card(res: SimpResult, spec_name: str, material_name: str) -> None:
@@ -81,7 +86,11 @@ def _print_simp_card(res: SimpResult, spec_name: str, material_name: str) -> Non
             ("eff/gram", f"{res.stiffness_efficiency:.2f}x vs solid block"),
             ("topo", f"components={res.n_components}, pruned_dust={res.pruned_dust_voxels}{oh_str}"),
             ("tip disp", f"{res.tip_disp_mm:.6f} mm"),
-            ("peak vM", f"{res.max_solid_vm_mpa:.2f} MPa global / {res.interior_peak_vm_mpa:.2f} MPa interior  (SF {res.safety_factor:.2f}x)"),
+            (
+                "peak vM",
+                f"{res.max_solid_vm_mpa:.2f} MPa global / {res.interior_peak_vm_mpa:.2f} MPa interior  "
+                f"(SF {res.safety_factor:.2f}x)",
+            ),
             ("iters", f"{res.total_iters} ({res.runtime_s:.2f}s)"),
         ],
     )
@@ -120,6 +129,104 @@ def _print_stl_card(audit: STLAudit, spec_name: str) -> None:
             ("out", str(audit.stl_path)),
         ],
     )
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    info = api.doctor()
+    if args.json:
+        emit_json(info)
+        return 0
+
+    mg = info["mgcg"]
+    ccx = info["calculix"]
+    mg_str = (
+        f"ready (openmp={mg['openmp_enabled']}, {mg['compiler']})"
+        if mg["available"]
+        else "fallback to pyamg (no C compiler found)"
+    )
+    ccx_str = f"{ccx['version']} ({ccx['path']})" if ccx["available"] else "missing (needed for validate/verify)"
+    print_card(
+        tag="INFO",
+        title=f"hephaestus {info['version']} doctor",
+        tldr=f"{info['os']} {info['machine']} ({info['cpus']} CPUs), Python {info['python']}",
+        fields=[
+            ("deps", f"numpy {info['deps']['numpy']} | scipy {info['deps']['scipy']} | pyamg {info['deps']['pyamg']} | skimage {info['deps']['scikit_image']}"),
+            ("mgcg c99", mg_str),
+            ("calculix", ccx_str),
+        ],
+    )
+    return 0
+
+
+def _cmd_init(args: argparse.Namespace) -> int:
+    if args.list or not args.preset:
+        data = api.list_presets()
+        if args.json:
+            emit_json(data)
+            return 0
+        print_card(
+            tag="INFO",
+            title="hephaestus presets & materials",
+            tldr="use: hephaestus init <preset> -o specs/part.toml --material <name>",
+            fields=[
+                *[("preset", f"{k:18s} {v}") for k, v in data["presets"].items()],
+                ("materials", ", ".join(data["materials"].keys())),
+            ],
+        )
+        return 0
+
+    out_path = Path(args.out) if args.out else Path(f"{args.preset}.toml")
+    written = api.init_spec(args.preset, out_path, material=args.material)
+    info = api.inspect_spec(written)
+    if args.json:
+        emit_json({"created": str(written), "inspect": info})
+        return 0
+
+    print_card(
+        tag="DONE",
+        title=f"created {written}",
+        tldr=f"preset={args.preset}, material={args.material}, {info['grid']} ({info['n_elems']} elems)",
+        fields=[
+            ("next", f"hephaestus run {written}"),
+            ("solver", f"{info['auto_solver']} (~{info['est_ram_mb']} MB RAM)"),
+            ("out stl", info["stl_path"]),
+        ],
+    )
+    return 0
+
+
+def _cmd_inspect(args: argparse.Namespace) -> int:
+    info = api.inspect_spec(args.spec)
+    if args.json:
+        emit_json(info)
+        return 0
+
+    stress_str = f"{info['allowable_stress_mpa']:.1f} MPa" if info["allowable_stress_mpa"] else "none"
+    sym_str = ", ".join(info["symmetry"]) if info["symmetry"] else "none"
+    print_card(
+        tag="INFO",
+        title=f"spec inspect ({info['name']})",
+        tldr=f"{info['grid']} ({info['n_elems']} elems, {info['n_dofs']} DOFs) -> {info['auto_solver']} (~{info['est_ram_mb']} MB)",
+        fields=[
+            ("dims", f"{info['dimensions_mm'][0]} x {info['dimensions_mm'][1]} x {info['dimensions_mm'][2]} mm @ {info['voxel_mm']} mm"),
+            ("material", f"{info['material']['name']} (E={info['material']['E_mpa']} MPa, yield={info['material']['yield_mpa']} MPa)"),
+            ("masks", f"passive_solid={info['passive_solid_pct']}%, passive_void={info['passive_void_pct']}%"),
+            ("opt", f"{info['optimizer']} / {info['objective']} (vf={info['volume_fraction']}, stress<={stress_str})"),
+            ("am / sym", f"overhang={info['am_overhang_axis'] or 'off'}, symmetry={sym_str}"),
+            ("out stl", info["stl_path"]),
+        ],
+    )
+    return 0
+
+
+def _cmd_validate(args: argparse.Namespace) -> int:
+    spec = load_spec(args.spec)
+    report = run_validation_gate(spec)
+    if args.json:
+        emit_json({"gate": asdict(report)})
+    else:
+        _print_gate_card(report, spec.name)
+    return 0
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
@@ -163,13 +270,61 @@ def _cmd_run(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_audit(args: argparse.Namespace) -> int:
+    res = api.audit_stl(args.stl)
+    if args.json:
+        emit_json(res)
+        return 0 if res["watertight"] else 1
+
+    tag = "PASS" if res["watertight"] else "FAIL"
+    status = "watertight manifold STL" if res["watertight"] else "NOT watertight (leaks or bad winding)"
+    print_card(
+        tag=tag,
+        title=f"stl audit ({res['stl_path']})",
+        tldr=f"{status} ({res['n_faces']} tris, {res['volume_mm3']:.2f} mm^3)",
+        fields=[
+            ("mesh", f"{res['n_verts']} verts / {res['n_faces']} tris (degen={res['degenerate_tris']})"),
+            ("leaks", f"boundary={res['boundary_edges']}, non_manifold={res['non_manifold_edges']}, flipped={res['flipped_edges']}"),
+            ("bbox", f"{res['size_mm'][0]} x {res['size_mm'][1]} x {res['size_mm'][2]} mm"),
+            ("volume", f"{res['volume_mm3']:.2f} mm^3"),
+        ],
+    )
+    return 0 if res["watertight"] else 1
+
+
+def _cmd_mcp(args: argparse.Namespace) -> int:
+    if args.print_config:
+        print_mcp_config()
+        return 0
+    return serve_stdio()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="hephaestus",
-        description="HEPHAESTUS generative engineering engine",
+        description="HEPHAESTUS open-source generative engineering engine",
+        epilog=HELP_EXAMPLES,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--version", action="version", version=f"hephaestus {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
+
+    p_doc = sub.add_parser("doctor", help="check OS, C99/OpenMP MGCG, and CalculiX readiness")
+    p_doc.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    p_doc.set_defaults(func=_cmd_doctor)
+
+    p_init = sub.add_parser("init", help="generate a validated TOML spec from a built-in preset")
+    p_init.add_argument("preset", nargs="?", help="preset name (omit or --list to list presets)")
+    p_init.add_argument("-o", "--out", help="destination .toml path (default: <preset>.toml)")
+    p_init.add_argument("--material", default="Al6061-T6", help="material preset (default: Al6061-T6)")
+    p_init.add_argument("--list", action="store_true", help="list available presets and materials")
+    p_init.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    p_init.set_defaults(func=_cmd_init)
+
+    p_ins = sub.add_parser("inspect", help="instant preflight check on a TOML spec")
+    p_ins.add_argument("spec", help="path to TOML spec file")
+    p_ins.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    p_ins.set_defaults(func=_cmd_inspect)
 
     p_val = sub.add_parser("validate", help="run CalculiX C3D8 + beam theory validation gate")
     p_val.add_argument("spec", help="path to TOML spec file")
@@ -182,6 +337,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--skip-verify", action="store_true", help="skip post-opt solid-only CalculiX check")
     p_run.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     p_run.set_defaults(func=_cmd_run)
+
+    p_aud = sub.add_parser("audit", help="audit any binary STL file for leaks and winding")
+    p_aud.add_argument("stl", help="path to binary .stl file")
+    p_aud.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    p_aud.set_defaults(func=_cmd_audit)
+
+    p_mcp = sub.add_parser("mcp", help="run STDIO Model Context Protocol (MCP) server for AI agents")
+    p_mcp.add_argument("--print-config", action="store_true", help="print Claude Code / Cursor MCP config")
+    p_mcp.set_defaults(func=_cmd_mcp)
 
     return parser
 
@@ -205,6 +369,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             tag="FAIL",
             title="hephaestus aborted",
             tldr=str(exc),
-            fields=[("spec", getattr(args, "spec", "-"))],
+            fields=[("spec", getattr(args, "spec", getattr(args, "stl", "-")))],
         )
         return 1

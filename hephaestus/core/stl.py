@@ -30,6 +30,27 @@ class STLAudit:
     stl_path: Path
 
 
+def _topology_counts(verts: np.ndarray, faces: np.ndarray) -> tuple[int, int, int]:
+    """return (boundary_edges, non_manifold_edges, flipped_edges) for an indexed triangle mesh."""
+    e_a = np.concatenate((faces[:, 0], faces[:, 1], faces[:, 2]))
+    e_b = np.concatenate((faces[:, 1], faces[:, 2], faces[:, 0]))
+    u_lo = np.minimum(e_a, e_b)
+    u_hi = np.maximum(e_a, e_b)
+    sign = np.where(e_a < e_b, 1, -1)
+
+    n_v = int(len(verts))
+    edge_keys = u_lo.astype(np.int64) * n_v + u_hi.astype(np.int64)
+    _, inv, counts = np.unique(edge_keys, return_inverse=True, return_counts=True)
+
+    boundary_edges = int(np.sum(counts == 1))
+    non_manifold_edges = int(np.sum(counts > 2))
+
+    wind_sum = np.zeros(len(counts), dtype=np.int64)
+    np.add.at(wind_sum, inv, sign)
+    flipped_edges = int(np.sum(wind_sum != 0))
+    return boundary_edges, non_manifold_edges, flipped_edges
+
+
 def _signed_volume_and_areas(verts: np.ndarray, faces: np.ndarray) -> tuple[float, np.ndarray]:
     v0 = verts[faces[:, 0]]
     v1 = verts[faces[:, 1]]
@@ -65,26 +86,7 @@ def audit_mesh_watertight(
     if signed_vol <= 0.0:
         raise MeshAuditError(f"mesh signed volume must be > 0 (outward winding), got {signed_vol:.4f}")
 
-    # build all 3 directed half-edges per triangle
-    e_a = np.concatenate((faces[:, 0], faces[:, 1], faces[:, 2]))
-    e_b = np.concatenate((faces[:, 1], faces[:, 2], faces[:, 0]))
-    u_lo = np.minimum(e_a, e_b)
-    u_hi = np.maximum(e_a, e_b)
-    sign = np.where(e_a < e_b, 1, -1)
-
-    # pack undirected edge pair (lo, hi) into unique 64-bit keys
-    n_v = int(len(verts))
-    edge_keys = u_lo.astype(np.int64) * n_v + u_hi.astype(np.int64)
-    _, inv, counts = np.unique(edge_keys, return_inverse=True, return_counts=True)
-
-    boundary_edges = int(np.sum(counts == 1))
-    non_manifold_edges = int(np.sum(counts > 2))
-
-    # every manifold edge shared by 2 consistently wound tris must traverse +1 and -1 -> sum == 0
-    wind_sum = np.zeros(len(counts), dtype=np.int64)
-    np.add.at(wind_sum, inv, sign)
-    flipped_edges = int(np.sum(wind_sum != 0))
-
+    boundary_edges, non_manifold_edges, flipped_edges = _topology_counts(verts, faces)
     drift_pct = abs(signed_vol - target_volume_mm3) / target_volume_mm3 * 100.0
 
     if boundary_edges > 0 or non_manifold_edges > 0 or flipped_edges > 0:
@@ -220,3 +222,85 @@ def export_watertight_stl(
     )
     write_binary_stl(out, verts, faces)
     return audit
+
+
+_STL_RECORD_DTYPE = np.dtype(
+    [
+        ("normal", "<f4", (3,)),
+        ("v0", "<f4", (3,)),
+        ("v1", "<f4", (3,)),
+        ("v2", "<f4", (3,)),
+        ("attr", "<u2"),
+    ]
+)
+
+
+def read_binary_stl(path: str | Path) -> tuple[np.ndarray, np.ndarray]:
+    """read a binary STL and weld coincident vertices into an indexed (verts, faces) mesh."""
+    p = Path(path)
+    if not p.is_file():
+        raise MeshAuditError(f"STL file not found: {p}")
+    raw = p.read_bytes()
+    if len(raw) < 84:
+        raise MeshAuditError(f"STL file too small ({len(raw)} bytes < 84): {p}")
+
+    n_faces = int(np.frombuffer(raw[80:84], dtype="<u4")[0])
+    expected_bytes = 84 + 50 * n_faces
+    if len(raw) != expected_bytes:
+        raise MeshAuditError(
+            f"binary STL size mismatch in {p}: got {len(raw)} bytes, expected {expected_bytes} "
+            f"for {n_faces} tris (ASCII STL or truncated file?)"
+        )
+    if n_faces < 4:
+        raise MeshAuditError(f"STL has only {n_faces} triangles")
+
+    records = np.frombuffer(raw[84:], dtype=_STL_RECORD_DTYPE)
+    tri_verts = np.stack((records["v0"], records["v1"], records["v2"]), axis=1)  # (n_faces, 3, 3)
+    flat_pts = tri_verts.reshape(-1, 3).astype(np.float64)
+    if np.any(~np.isfinite(flat_pts)):
+        raise MeshAuditError("STL contains NaN or Inf vertex coordinates")
+
+    # weld shared float32 triangle corners into unique indexed vertices
+    verts, inv = np.unique(tri_verts.reshape(-1, 3), axis=0, return_inverse=True)
+    faces = inv.reshape(n_faces, 3).astype(np.int64)
+    return verts.astype(np.float64), faces
+
+
+def audit_stl_file(path: str | Path) -> dict[str, object]:
+    """audit any binary STL on disk for leaks, non-manifold edges, winding, and volume."""
+    p = Path(path)
+    verts, faces = read_binary_stl(p)
+    signed_vol, areas = _signed_volume_and_areas(verts, faces)
+    degen_tris = int(
+        np.sum(
+            (faces[:, 0] == faces[:, 1])
+            | (faces[:, 1] == faces[:, 2])
+            | (faces[:, 2] == faces[:, 0])
+            | (areas <= 1e-12)
+        )
+    )
+    boundary, non_manifold, flipped = _topology_counts(verts, faces)
+    watertight = (
+        boundary == 0
+        and non_manifold == 0
+        and flipped == 0
+        and degen_tris == 0
+        and signed_vol > 0.0
+    )
+    bmin = np.min(verts, axis=0)
+    bmax = np.max(verts, axis=0)
+    size = bmax - bmin
+    return {
+        "stl_path": str(p),
+        "n_verts": int(len(verts)),
+        "n_faces": int(len(faces)),
+        "degenerate_tris": degen_tris,
+        "boundary_edges": boundary,
+        "non_manifold_edges": non_manifold,
+        "flipped_edges": flipped,
+        "watertight": bool(watertight),
+        "volume_mm3": round(float(signed_vol), 4),
+        "bbox_min_mm": [round(float(x), 4) for x in bmin],
+        "bbox_max_mm": [round(float(x), 4) for x in bmax],
+        "size_mm": [round(float(x), 4) for x in size],
+    }
