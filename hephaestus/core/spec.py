@@ -10,6 +10,8 @@ import tomllib
 
 VALID_FACES = frozenset({"x_min", "x_max", "y_min", "y_max", "z_min", "z_max"})
 VALID_LOAD_REGIONS = frozenset({"full_face", "bottom_edge", "mid_line"})
+VALID_AXES = frozenset({"x", "y", "z"})
+VALID_BUILD_DIRS = frozenset({"+x", "-x", "+y", "-y", "+z", "-z"})
 
 
 class SpecError(ValueError):
@@ -70,6 +72,8 @@ class OptimizeConfig:
     max_iters_per_stage: int
     move_limit: float
     tol: float
+    symmetry: tuple[str, ...] = ()
+    am_overhang_axis: str | None = None
 
 
 @dataclass(frozen=True)
@@ -287,6 +291,26 @@ def load_spec(path: str | Path) -> Spec:
         raise SpecError(f"optimize.move_limit must be <= 1.0, got {move_limit}")
     tol = _pos_float(opt_raw.get("tol", 0.01), "optimize.tol")
 
+    sym_raw = opt_raw.get("symmetry", [])
+    if not isinstance(sym_raw, list):
+        raise SpecError("optimize.symmetry must be a list of axes like [\"z\"]")
+    sym_axes: list[str] = []
+    for ax in sym_raw:
+        s = str(ax).strip()
+        if s not in VALID_AXES:
+            raise SpecError(f"optimize.symmetry axis must be in {sorted(VALID_AXES)}, got {s!r}")
+        if s not in sym_axes:
+            sym_axes.append(s)
+
+    am_raw = opt_raw.get("am_overhang_axis")
+    am_axis: str | None = None
+    if am_raw is not None and str(am_raw).strip():
+        am_axis = str(am_raw).strip()
+        if am_axis not in VALID_BUILD_DIRS:
+            raise SpecError(
+                f"optimize.am_overhang_axis must be in {sorted(VALID_BUILD_DIRS)}, got {am_axis!r}"
+            )
+
     optimize = OptimizeConfig(
         volume_fraction=vf,
         min_thickness_mm=min_thick,
@@ -295,6 +319,8 @@ def load_spec(path: str | Path) -> Spec:
         max_iters_per_stage=max_iters,
         move_limit=move_limit,
         tol=tol,
+        symmetry=tuple(sym_axes),
+        am_overhang_axis=am_axis,
     )
 
     exp_raw = _require_section(raw, "export")

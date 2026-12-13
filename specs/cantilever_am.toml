@@ -1,0 +1,41 @@
+# cantilever-am — 45-degree self-supporting additive manufacturing overhang + Z-symmetry.
+# build direction +y (bottom y=0 is the build plate): zero supports needed in metal LPBF.
+
+[meta]
+name = "cantilever-am"
+
+[design_space]
+length_mm = 120.0
+height_mm = 40.0
+width_mm = 20.0
+voxel_mm = 4.0
+
+[material]
+name = "Al6061-T6"
+E_mpa = 68900.0
+nu = 0.33
+yield_mpa = 276.0
+
+[boundary]
+fixed_face = "x_min"
+
+[[loads]]
+name = "tip_down"
+face = "x_max"
+region = "bottom_edge"
+force_n = [0.0, -1000.0, 0.0]
+
+[optimize]
+volume_fraction = 0.35
+min_thickness_mm = 8.0
+penalty_schedule = [1.0, 2.0, 3.0]
+beta_schedule = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0]
+max_iters_per_stage = 30
+move_limit = 0.2
+tol = 0.01
+symmetry = ["z"]
+am_overhang_axis = "+y"
+
+[export]
+stl_path = "out/cantilever_am.stl"
+max_volume_drift_pct = 2.0

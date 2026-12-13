@@ -56,6 +56,11 @@ def _cmd_validate(args: argparse.Namespace) -> int:
 
 def _print_simp_card(res: SimpResult, spec_name: str, material_name: str) -> None:
     ratio = res.final_compliance / res.initial_compliance
+    oh_str = (
+        f", overhang_45={res.unsupported_overhangs} bad"
+        if res.unsupported_overhangs is not None
+        else ""
+    )
     print_card(
         tag="DONE",
         title=f"simp topopt ({spec_name})",
@@ -70,7 +75,7 @@ def _print_simp_card(res: SimpResult, spec_name: str, material_name: str) -> Non
             ("filter r", f"{res.r_min_mm:.2f} mm"),
             ("comp c", f"{res.initial_compliance:.2f} (full) -> {res.final_compliance:.2f} N*mm ({ratio:.2f}x)"),
             ("eff/gram", f"{res.stiffness_efficiency:.2f}x vs solid block"),
-            ("topo", f"components={res.n_components}, pruned_dust={res.pruned_dust_voxels}"),
+            ("topo", f"components={res.n_components}, pruned_dust={res.pruned_dust_voxels}{oh_str}"),
             ("tip disp", f"{res.tip_disp_mm:.6f} mm"),
             ("peak vM", f"{res.max_solid_vm_mpa:.2f} MPa  (SF {res.safety_factor:.2f}x)"),
             ("iters", f"{res.total_iters} ({res.runtime_s:.2f}s)"),

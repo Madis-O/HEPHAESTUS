@@ -1,0 +1,40 @@
+# cantilever-1mm — 96,000-voxel (312,543 DOF) torture test on 8 GB M1 via matrix-free MGCG.
+# zero global stiffness matrix in RAM; Z-symmetry keeps load paths crisp.
+
+[meta]
+name = "cantilever-1mm"
+
+[design_space]
+length_mm = 120.0
+height_mm = 40.0
+width_mm = 20.0
+voxel_mm = 1.0
+
+[material]
+name = "Al6061-T6"
+E_mpa = 68900.0
+nu = 0.33
+yield_mpa = 276.0
+
+[boundary]
+fixed_face = "x_min"
+
+[[loads]]
+name = "tip_down"
+face = "x_max"
+region = "full_face"
+force_n = [0.0, -1000.0, 0.0]
+
+[optimize]
+volume_fraction = 0.35
+min_thickness_mm = 4.0
+penalty_schedule = [1.0, 2.0, 3.0]
+beta_schedule = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0]
+max_iters_per_stage = 12
+move_limit = 0.2
+tol = 0.02
+symmetry = ["z"]
+
+[export]
+stl_path = "out/cantilever_1mm.stl"
+max_volume_drift_pct = 2.0

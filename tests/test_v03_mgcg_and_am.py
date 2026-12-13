@@ -1,0 +1,85 @@
+#test_v03_mgcg_and_am.py  tests for C99/OpenMP MGCG, AM 45-deg adjoint, and self-supporting prints
+# proves matrix-free MGCG matches splu, overhang gradients match finite diffs, and 0 overhangs slip through.
+
+from __future__ import annotations
+
+from pathlib import Path
+import unittest
+
+import numpy as np
+
+from hephaestus.core.grid import VoxelGrid
+from hephaestus.core.spec import LoadCase, load_spec
+from hephaestus.modules.structural.am_filter import (
+    am_overhang_adjoint,
+    am_overhang_filter,
+    audit_overhang_45deg,
+)
+from hephaestus.modules.structural.fea import FEASolver, build_load_vector, fixed_dofs_for_face
+from hephaestus.modules.structural.mgcg import MGCGSolver
+from hephaestus.modules.structural.simp import run_simp
+
+
+class V03MgcgAndAmTests(unittest.TestCase):
+    def test_mgcg_matches_direct_under_1e9_contrast(self) -> None:
+        grid = VoxelGrid(12, 8, 4, dx=4.0)
+        fixed = fixed_dofs_for_face(grid, "x_min")
+        f = build_load_vector(
+            grid, [LoadCase(name="tip", face="x_max", region="full_face", force_n=(0.0, -1000.0, 0.0))]
+        )
+        ijk = grid.elem_ijk
+        solid = (ijk[:, 0] == 0) | (ijk[:, 0] == 11) | (ijk[:, 1] == 0) | (ijk[:, 1] == 7)
+        E_elem = np.where(solid, 68900.0, 1e-9 * 68900.0)
+
+        r_dir = FEASolver(grid, 0.33).solve(E_elem, f, fixed, solver="direct")
+        mg = MGCGSolver(grid, 0.33, fixed)
+        self.assertTrue(mg.supported)
+        mg.prepare(E_elem)
+        out = mg.solve_one(f, rtol=1e-7)
+        self.assertIsNotNone(out)
+        u_mg, _, _ = out
+        rel_err = float(np.linalg.norm(r_dir.u - u_mg) / np.linalg.norm(r_dir.u))
+        self.assertLess(rel_err, 1e-5)
+
+    def test_am_overhang_adjoint_matches_finite_differences(self) -> None:
+        rng = np.random.default_rng(19)
+        grid = VoxelGrid(5, 6, 4, dx=2.0)
+        for axis in ("+y", "-y", "+x", "-z"):
+            rho = rng.uniform(0.05, 0.95, size=grid.n_elem)
+            w = rng.normal(size=grid.n_elem)
+            _, cache = am_overhang_filter(rho, grid, axis)
+            grad_adj = am_overhang_adjoint(w, cache)
+
+            eps = 1e-6
+            grad_fd = np.zeros_like(rho)
+            for i in range(grid.n_elem):
+                rp = rho.copy()
+                rp[i] += eps
+                rm = rho.copy()
+                rm[i] -= eps
+                xp, _ = am_overhang_filter(rp, grid, axis)
+                xm, _ = am_overhang_filter(rm, grid, axis)
+                grad_fd[i] = float(np.dot(w, xp - xm) / (2.0 * eps))
+
+            rel = float(np.linalg.norm(grad_adj - grad_fd) / np.linalg.norm(grad_fd))
+            self.assertLess(rel, 1e-5, msg=f"adjoint mismatch on {axis}")
+
+    def test_cantilever_am_zero_overhang_and_z_symmetry(self) -> None:
+        spec = load_spec(Path(__file__).resolve().parents[1] / "specs" / "cantilever_am.toml")
+        res = run_simp(spec)
+        ds = spec.design_space
+        grid = VoxelGrid(ds.nx, ds.ny, ds.nz, ds.voxel_mm)
+
+        bad, above = audit_overhang_45deg(res.rho_phys, grid, "+y")
+        self.assertGreater(above, 100)
+        self.assertEqual(bad, 0)
+        self.assertEqual(res.unsupported_overhangs, 0)
+        self.assertLessEqual(res.greyness_mnd_pct, 5.0)
+
+        vol = np.reshape(res.rho_phys, (ds.nx, ds.ny, ds.nz), order="F")
+        z_asym = float(np.max(np.abs(vol - vol[:, :, ::-1])))
+        self.assertLess(z_asym, 1e-6)
+
+
+if __name__ == "__main__":
+    unittest.main()

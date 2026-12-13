@@ -11,6 +11,12 @@ from scipy.ndimage import label
 
 from hephaestus.core.grid import VoxelGrid
 from hephaestus.core.spec import Spec
+from hephaestus.modules.structural.am_filter import (
+    OverhangCache,
+    am_overhang_adjoint,
+    am_overhang_filter,
+    audit_overhang_45deg,
+)
 from hephaestus.modules.structural.element import compute_gauss_stresses
 from hephaestus.modules.structural.fea import (
     FEASolver,
@@ -38,24 +44,42 @@ class SimpResult:
     stiffness_efficiency: float
     n_components: int
     pruned_dust_voxels: int
+    unsupported_overhangs: int | None
     total_iters: int
     runtime_s: float
     r_min_mm: float
 
 
+def _symmetrize(arr_flat: np.ndarray, grid: VoxelGrid, axes: tuple[str, ...]) -> np.ndarray:
+    if not axes:
+        return arr_flat
+    arr = np.reshape(arr_flat, (grid.nx, grid.ny, grid.nz), order="F").copy()
+    ax_idx = {"x": 0, "y": 1, "z": 2}
+    for ax in axes:
+        i = ax_idx[ax]
+        arr = 0.5 * (arr + np.flip(arr, axis=i))
+    return np.ascontiguousarray(arr.reshape(-1, order="F"))
+
+
 def _project_field(
     dens_filter: DensityFilter,
+    grid: VoxelGrid,
     rho: np.ndarray,
     beta: float,
     eta: float,
     passive_void: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray]:
+    am_overhang_axis: str | None = None,
+) -> tuple[np.ndarray, np.ndarray, OverhangCache | None]:
     rho_tilde = dens_filter.apply(rho)
-    rho_phys, dproj = heaviside_project(rho_tilde, beta, eta)
+    rho_proj, dproj = heaviside_project(rho_tilde, beta, eta)
+    oh_cache: OverhangCache | None = None
+    if am_overhang_axis is not None:
+        rho_phys, oh_cache = am_overhang_filter(rho_proj, grid, am_overhang_axis)
+    else:
+        rho_phys = rho_proj
     if np.any(passive_void):
         rho_phys[passive_void] = 0.0
-        dproj[passive_void] = 0.0
-    return rho_phys, dproj
+    return rho_phys, dproj, oh_cache
 
 
 class OCOptimizer:
@@ -67,6 +91,7 @@ class OCOptimizer:
         dc_drho: np.ndarray,
         dv_drho: np.ndarray,
         dens_filter: DensityFilter,
+        grid: VoxelGrid,
         beta: float,
         eta: float,
         vol_frac: float,
@@ -74,6 +99,8 @@ class OCOptimizer:
         passive_void: np.ndarray,
         move_limit: float,
         damping: float,
+        symmetry: tuple[str, ...] = (),
+        am_overhang_axis: str | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         lo_box = np.maximum(0.0, rho - move_limit)
         hi_box = np.minimum(1.0, rho + move_limit)
@@ -86,9 +113,12 @@ class OCOptimizer:
         for _ in range(20):
             b_hi = np.maximum(neg_dc / (lam_hi * dv_safe), 1e-12)
             cand = np.clip(rho * (b_hi**damping), lo_box, hi_box)
+            cand = _symmetrize(cand, grid, symmetry)
             cand[passive_solid] = 1.0
             cand[passive_void] = 0.0
-            phys, _ = _project_field(dens_filter, cand, beta, eta, passive_void)
+            phys, _, _ = _project_field(
+                dens_filter, grid, cand, beta, eta, passive_void, am_overhang_axis
+            )
             if float(np.mean(phys)) <= vol_frac:
                 break
             lam_hi *= 10.0
@@ -99,9 +129,12 @@ class OCOptimizer:
             lam_mid = 0.5 * (lam_lo + lam_hi)
             b_mid = np.maximum(neg_dc / (max(lam_mid, 1e-30) * dv_safe), 1e-12)
             cand = np.clip(rho * (b_mid**damping), lo_box, hi_box)
+            cand = _symmetrize(cand, grid, symmetry)
             cand[passive_solid] = 1.0
             cand[passive_void] = 0.0
-            phys, _ = _project_field(dens_filter, cand, beta, eta, passive_void)
+            phys, _, _ = _project_field(
+                dens_filter, grid, cand, beta, eta, passive_void, am_overhang_axis
+            )
             if float(np.mean(phys)) > vol_frac:
                 lam_lo = lam_mid
             else:
@@ -253,7 +286,9 @@ def run_simp(
 
         for stage_it in range(1, opt_cfg.max_iters_per_stage + 1):
             total_iters += 1
-            rho_phys, dproj = _project_field(dens_filter, rho, beta, eta, passive_void)
+            rho_phys, dproj, oh_cache = _project_field(
+                dens_filter, grid, rho, beta, eta, passive_void, opt_cfg.am_overhang_axis
+            )
 
             E_elem = E_min + (rho_phys**p) * (E0 - E_min)
             if last_change >= 0.04:
@@ -275,15 +310,28 @@ def run_simp(
             for w, r in zip(load_weights, results):
                 weighted_ce += w * r.elem_ce
 
-            dc_drho_phys = -p * (rho_phys ** (p - 1.0)) * (E0 - E_min) * weighted_ce
-            dc_drho = dens_filter.chain_rule(dproj, dc_drho_phys)
-            dv_drho = dens_filter.chain_rule(dproj, dv_drho_phys)
+            dc_dxi = -p * (rho_phys ** (p - 1.0)) * (E0 - E_min) * weighted_ce
+            dv_dxi = dv_drho_phys.copy()
+            if np.any(passive_void):
+                dc_dxi[passive_void] = 0.0
+                dv_dxi[passive_void] = 0.0
+
+            if oh_cache is not None:
+                dc_dproj = am_overhang_adjoint(dc_dxi, oh_cache)
+                dv_dproj = am_overhang_adjoint(dv_dxi, oh_cache)
+            else:
+                dc_dproj = dc_dxi
+                dv_dproj = dv_dxi
+
+            dc_drho = _symmetrize(dens_filter.chain_rule(dproj, dc_dproj), grid, opt_cfg.symmetry)
+            dv_drho = _symmetrize(dens_filter.chain_rule(dproj, dv_dproj), grid, opt_cfg.symmetry)
 
             rho_next, rho_phys = oc.step(
                 rho=rho,
                 dc_drho=dc_drho,
                 dv_drho=dv_drho,
                 dens_filter=dens_filter,
+                grid=grid,
                 beta=beta,
                 eta=eta,
                 vol_frac=opt_cfg.volume_fraction,
@@ -291,6 +339,8 @@ def run_simp(
                 passive_void=passive_void,
                 move_limit=eff_move,
                 damping=damping,
+                symmetry=opt_cfg.symmetry,
+                am_overhang_axis=opt_cfg.am_overhang_axis,
             )
 
             last_change = float(np.max(np.abs(rho_next - rho)))
@@ -305,10 +355,20 @@ def run_simp(
 
     p_end = float(opt_cfg.penalty_schedule[-1])
     beta_end = float(opt_cfg.beta_schedule[-1])
-    rho_phys, _ = _project_field(dens_filter, rho, beta_end, eta, passive_void)
+    rho_phys, _, _ = _project_field(
+        dens_filter, grid, rho, beta_end, eta, passive_void, opt_cfg.am_overhang_axis
+    )
     rho_phys, n_comp, pruned_dust = _check_connectivity_and_prune(
         rho_phys, grid, clamp_elems, load_elems
     )
+
+    unsupported_oh: int | None = None
+    if opt_cfg.am_overhang_axis is not None:
+        unsupported_oh, _ = audit_overhang_45deg(rho_phys, grid, opt_cfg.am_overhang_axis)
+        if unsupported_oh > 0:
+            raise OptimizationError(
+                f"AM 45-deg overhang audit failed: {unsupported_oh} unsupported voxels on {opt_cfg.am_overhang_axis}"
+            )
 
     E_final = E_min + (rho_phys**p_end) * (E0 - E_min)
     final_results = fea.solve_many(
@@ -361,6 +421,7 @@ def run_simp(
         stiffness_efficiency=eff,
         n_components=n_comp,
         pruned_dust_voxels=pruned_dust,
+        unsupported_overhangs=unsupported_oh,
         total_iters=total_iters,
         runtime_s=time.perf_counter() - t0,
         r_min_mm=dens_filter.r_min_mm,
