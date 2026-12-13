@@ -56,6 +56,8 @@ def bench_specs() -> None:
         ("specs/cantilever.toml", True),
         ("specs/cantilever_am.toml", True),
         ("specs/bracket_multiload.toml", True),
+        ("specs/l_bracket_stress.toml", False),
+        ("specs/mac_leg_link.toml", False),
         ("specs/cantilever_2mm.toml", False),
     ]
     for rel_path, run_pre_gate in specs:

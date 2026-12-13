@@ -1,0 +1,55 @@
+# l-bracket-stress — classic sharp re-entrant corner stress torture test.
+# compliance-only keeps a razor-sharp 90-deg inside corner; stress-constrained MMA rounds it out.
+
+[meta]
+name = "l-bracket-stress"
+
+[design_space]
+length_mm = 80.0
+height_mm = 80.0
+width_mm = 12.0
+voxel_mm = 4.0
+
+[material]
+name = "Al6061-T6"
+E_mpa = 68900.0
+nu = 0.33
+yield_mpa = 276.0
+
+[boundary]
+fixed_face = "y_max"
+box_min_mm = [0.0, 80.0, 0.0]
+box_max_mm = [28.0, 80.0, 12.0]
+
+[[loads]]
+name = "tip_down"
+face = "x_max"
+region = "full_face"
+box_min_mm = [80.0, 16.0, 0.0]
+box_max_mm = [80.0, 28.0, 12.0]
+force_n = [0.0, -2500.0, 0.0]
+
+[[keep_out]]
+name = "l_cutout"
+shape = "box"
+min_mm = [32.0, 32.0, 0.0]
+max_mm = [80.0, 80.0, 12.0]
+
+[optimize]
+optimizer = "mma"
+objective = "min_compliance"
+volume_fraction = 0.35
+min_thickness_mm = 8.0
+max_stress_mpa = 95.0
+stress_p_norm = 8.0
+stress_q_relax = 0.5
+penalty_schedule = [1.0, 2.0, 3.0]
+beta_schedule = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0]
+max_iters_per_stage = 35
+move_limit = 0.2
+tol = 0.01
+symmetry = ["z"]
+
+[export]
+stl_path = "out/l_bracket_stress.stl"
+max_volume_drift_pct = 2.0

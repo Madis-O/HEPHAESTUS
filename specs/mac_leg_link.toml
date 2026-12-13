@@ -1,0 +1,78 @@
+# mac-leg-link — first real MCFD robot dog leg link prototype.
+# min-mass under 2 independent stance/brake loads + Z-axis bearing bores + SF >= 4.0.
+
+[meta]
+name = "mac-leg-link"
+
+[design_space]
+length_mm = 160.0
+height_mm = 40.0
+width_mm = 16.0
+voxel_mm = 4.0
+
+[material]
+name = "Al6061-T6"
+E_mpa = 68900.0
+nu = 0.33
+yield_mpa = 276.0
+
+[boundary]
+fixed_face = "x_min"
+
+[[loads]]
+name = "stance_impact"
+face = "x_max"
+region = "full_face"
+force_n = [0.0, -1500.0, 0.0]
+
+[[loads]]
+name = "trot_brake"
+face = "x_max"
+region = "full_face"
+force_n = [-1000.0, -800.0, 0.0]
+
+[[keep_out]]
+name = "hip_bore"
+shape = "cylinder"
+center_mm = [20.0, 20.0, 8.0]
+axis = "z"
+radius_mm = 6.0
+length_mm = 20.0
+
+[[keep_out]]
+name = "knee_bore"
+shape = "cylinder"
+center_mm = [140.0, 20.0, 8.0]
+axis = "z"
+radius_mm = 6.0
+length_mm = 20.0
+
+[[keep_in]]
+name = "hip_clevis"
+shape = "box"
+min_mm = [0.0, 8.0, 0.0]
+max_mm = [12.0, 32.0, 16.0]
+
+[[keep_in]]
+name = "knee_clevis"
+shape = "box"
+min_mm = [148.0, 8.0, 0.0]
+max_mm = [160.0, 32.0, 16.0]
+
+[optimize]
+optimizer = "mma"
+objective = "min_mass"
+target_safety_factor = 4.0
+min_thickness_mm = 8.0
+stress_p_norm = 8.0
+stress_q_relax = 0.5
+penalty_schedule = [1.0, 2.0, 3.0]
+beta_schedule = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0]
+max_iters_per_stage = 35
+move_limit = 0.2
+tol = 0.01
+symmetry = ["z"]
+
+[export]
+stl_path = "out/mac_leg_link.stl"
+max_volume_drift_pct = 2.0
