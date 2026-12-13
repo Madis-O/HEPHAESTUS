@@ -61,15 +61,19 @@ def _print_simp_card(res: SimpResult, spec_name: str, material_name: str) -> Non
         if res.unsupported_overhangs is not None
         else ""
     )
+    opt_str = res.optimizer_used
+    if res.allowable_stress_mpa is not None:
+        opt_str += f" (stress <= {res.allowable_stress_mpa:.1f} MPa)"
     print_card(
         tag="DONE",
         title=f"simp topopt ({spec_name})",
         tldr=(
-            f"{res.volume_fraction * 100:.1f}% material kept, "
+            f"{res.volume_fraction * 100:.1f}% material kept ({res.optimizer_used}), "
             f"greyness M_nd={res.greyness_mnd_pct:.2f}%, {res.total_iters} iters in {res.runtime_s:.2f}s"
         ),
         fields=[
             ("material", material_name),
+            ("solver", opt_str),
             ("vol frac", f"{res.volume_fraction * 100:.2f}%"),
             ("greyness", f"{res.greyness_mnd_pct:.2f}%  (gate <= 5.0%)"),
             ("filter r", f"{res.r_min_mm:.2f} mm"),
@@ -77,7 +81,7 @@ def _print_simp_card(res: SimpResult, spec_name: str, material_name: str) -> Non
             ("eff/gram", f"{res.stiffness_efficiency:.2f}x vs solid block"),
             ("topo", f"components={res.n_components}, pruned_dust={res.pruned_dust_voxels}{oh_str}"),
             ("tip disp", f"{res.tip_disp_mm:.6f} mm"),
-            ("peak vM", f"{res.max_solid_vm_mpa:.2f} MPa  (SF {res.safety_factor:.2f}x)"),
+            ("peak vM", f"{res.max_solid_vm_mpa:.2f} MPa global / {res.interior_peak_vm_mpa:.2f} MPa interior  (SF {res.safety_factor:.2f}x)"),
             ("iters", f"{res.total_iters} ({res.runtime_s:.2f}s)"),
         ],
     )

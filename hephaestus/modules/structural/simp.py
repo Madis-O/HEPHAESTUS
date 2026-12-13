@@ -1,5 +1,5 @@
-#simp.py  3D SIMP topology optimiser with continuation + OC (MMA seam ready)
-# handles independent multi-load cases, keep-in/keep-out regions, and 6-connected solid checks.
+#simp.py  3D SIMP topology optimiser with OC and stress-constrained MMA
+# supports compliance minimization, min-mass under von Mises yield, multi-load, and AM overhangs.
 
 from __future__ import annotations
 
@@ -22,9 +22,11 @@ from hephaestus.modules.structural.fea import (
     FEASolver,
     PreconditionerCache,
     build_load_vectors,
-    fixed_dofs_for_face,
+    fixed_dofs_for_boundary,
 )
 from hephaestus.modules.structural.filter import DensityFilter, heaviside_project
+from hephaestus.modules.structural.mma import MMAOptimizer
+from hephaestus.modules.structural.stress import pnorm_stress_and_adjoint
 
 
 class OptimizationError(RuntimeError):
@@ -40,8 +42,11 @@ class SimpResult:
     greyness_mnd_pct: float
     tip_disp_mm: float
     max_solid_vm_mpa: float
+    interior_peak_vm_mpa: float
     safety_factor: float
     stiffness_efficiency: float
+    optimizer_used: str
+    allowable_stress_mpa: float | None
     n_components: int
     pruned_dust_voxels: int
     unsupported_overhangs: int | None
@@ -82,8 +87,25 @@ def _project_field(
     return rho_phys, dproj, oh_cache
 
 
+def _pullback_sensitivity(
+    dens_filter: DensityFilter,
+    grid: VoxelGrid,
+    dproj: np.ndarray,
+    oh_cache: OverhangCache | None,
+    df_dxi: np.ndarray,
+    passive_void: np.ndarray,
+    symmetry: tuple[str, ...],
+) -> np.ndarray:
+    vec = df_dxi.copy()
+    if np.any(passive_void):
+        vec[passive_void] = 0.0
+    if oh_cache is not None:
+        vec = am_overhang_adjoint(vec, oh_cache)
+    return _symmetrize(dens_filter.chain_rule(dproj, vec), grid, symmetry)
+
+
 class OCOptimizer:
-    """Optimality Criteria updater (drop-in seam so MMA can replace it for multi-constraint later)."""
+    """Optimality Criteria updater for pure compliance + volume fraction."""
 
     def step(
         self,
@@ -149,13 +171,16 @@ class OCOptimizer:
 
 def _build_passive_masks(
     grid: VoxelGrid, spec: Spec
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """return (passive_solid, passive_void, clamp_elems, load_elems)."""
-    clamp_elems = grid.face_elements(spec.boundary.fixed_face)
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """return (passive_solid, passive_void, clamp_elems, load_elems, stress_mask)."""
+    clamp_elems = grid.boundary_elements(spec.boundary)
+    clamp_nodes = grid.boundary_nodes(spec.boundary)
 
     load_nodes: set[int] = set()
     for lc in spec.loads:
-        nodes, _ = grid.region_nodes_and_weights(lc.face, lc.region)
+        nodes, _ = grid.region_nodes_and_weights(
+            lc.face, lc.region, lc.box_min_mm, lc.box_max_mm
+        )
         load_nodes.update(int(n) for n in nodes)
     load_elems = np.flatnonzero(np.isin(grid.elem_nodes, list(load_nodes)).any(axis=1))
 
@@ -175,7 +200,14 @@ def _build_passive_masks(
             f"{int(np.sum(overlap))} voxels are marked both keep_in/support and keep_out"
         )
 
-    return passive_solid, passive_void, clamp_elems, load_elems
+    # stress evaluation excludes void cutouts and 1-ring BC singularity nodes
+    bc_nodes = np.unique(np.concatenate((clamp_nodes, np.array(sorted(load_nodes), dtype=np.int64))))
+    bc_buffer = np.isin(grid.elem_nodes, bc_nodes).any(axis=1)
+    stress_mask = (~passive_void) & (~bc_buffer)
+    if not np.any(stress_mask):
+        stress_mask = (~passive_void) & (~np.isin(np.arange(grid.n_elem), clamp_elems))
+
+    return passive_solid, passive_void, clamp_elems, load_elems, stress_mask
 
 
 def discreteness_mnd(rho_phys: np.ndarray) -> float:
@@ -225,42 +257,49 @@ def run_simp(
     optimizer: OCOptimizer | None = None,
     eta: float = 0.5,
 ) -> SimpResult:
-    """run ramped 3D SIMP topology optimisation with independent multi-load cases."""
+    """run ramped 3D SIMP topology optimisation (OC or stress-constrained MMA)."""
     t0 = time.perf_counter()
     ds = spec.design_space
     opt_cfg = spec.optimize
     grid = VoxelGrid(ds.nx, ds.ny, ds.nz, ds.voxel_mm)
     fea = FEASolver(grid, spec.material.nu)
-    fixed_dofs = fixed_dofs_for_face(grid, spec.boundary.fixed_face)
+    fixed_dofs = fixed_dofs_for_boundary(grid, spec.boundary)
 
     load_pairs = build_load_vectors(grid, spec.loads)
     load_vectors = [fk for _, fk in load_pairs]
     load_weights = [lc.weight for lc in spec.loads]
 
     dens_filter = DensityFilter(grid, opt_cfg.min_thickness_mm)
-    passive_solid, passive_void, clamp_elems, load_elems = _build_passive_masks(grid, spec)
+    passive_solid, passive_void, clamp_elems, load_elems, stress_mask = _build_passive_masks(
+        grid, spec
+    )
     passive_vf = float(np.mean(passive_solid))
     void_vf = float(np.mean(passive_void))
-    if passive_vf >= opt_cfg.volume_fraction:
-        raise OptimizationError(
-            f"passive solid voxels use {passive_vf:.3f} >= target volume_fraction "
-            f"{opt_cfg.volume_fraction:.3f}"
-        )
-    if 1.0 - void_vf <= opt_cfg.volume_fraction:
-        raise OptimizationError(
-            f"keep_out voids leave only {1.0 - void_vf:.3f} <= target volume_fraction "
-            f"{opt_cfg.volume_fraction:.3f}"
-        )
+
+    if opt_cfg.objective == "min_compliance":
+        if passive_vf >= opt_cfg.volume_fraction:
+            raise OptimizationError(
+                f"passive solid voxels use {passive_vf:.3f} >= target volume_fraction "
+                f"{opt_cfg.volume_fraction:.3f}"
+            )
+        if 1.0 - void_vf <= opt_cfg.volume_fraction:
+            raise OptimizationError(
+                f"keep_out voids leave only {1.0 - void_vf:.3f} <= target volume_fraction "
+                f"{opt_cfg.volume_fraction:.3f}"
+            )
 
     E0 = spec.material.E_mpa
     E_min = 1e-9 * E0
 
-    # baseline compliance of the full design domain (respecting keep_out voids)
     E_full = np.where(passive_void, E_min, E0)
     full_results = fea.solve_many(E_full, load_vectors, fixed_dofs, solver="auto")
     initial_compliance = float(sum(w * r.compliance for w, r in zip(load_weights, full_results)))
 
-    rho = np.full(grid.n_elem, opt_cfg.volume_fraction, dtype=np.float64)
+    init_vf = 0.85 if opt_cfg.objective == "min_mass" else opt_cfg.volume_fraction
+    rho = np.full(grid.n_elem, init_vf, dtype=np.float64)
+    rho[passive_solid] = 1.0
+    rho[passive_void] = 0.0
+    rho = _symmetrize(rho, grid, opt_cfg.symmetry)
     rho[passive_solid] = 1.0
     rho[passive_void] = 0.0
 
@@ -270,17 +309,47 @@ def run_simp(
     for b in opt_cfg.beta_schedule[1:]:
         stages.append((float(p_final), float(b)))
 
-    oc = OCOptimizer() if optimizer is None else optimizer
+    use_mma = (optimizer is None) and (opt_cfg.optimizer == "mma")
+    allowable = opt_cfg.allowable_stress_mpa
+    n_loads = len(load_vectors)
+
+    mma: MMAOptimizer | None = None
+    c_norm: np.ndarray | None = None
+    xmin = np.zeros(grid.n_elem, dtype=np.float64)
+    xmax = np.ones(grid.n_elem, dtype=np.float64)
+    xmin[passive_solid] = 1.0
+    xmax[passive_void] = 0.0
+
+    if use_mma:
+        n_con = (1 if opt_cfg.objective == "min_compliance" else 0) + (
+            n_loads if allowable is not None else 0
+        )
+        mma = MMAOptimizer(
+            n_vars=grid.n_elem,
+            n_constraints=max(n_con, 1),
+            move_limit=opt_cfg.move_limit,
+        )
+        if allowable is not None:
+            c_norm = np.ones(n_loads, dtype=np.float64)
+    else:
+        oc = OCOptimizer() if optimizer is None else optimizer
+
     precond_cache = PreconditionerCache()
     u_prev_list: list[np.ndarray] | None = None
     total_iters = 0
     dv_drho_phys = np.full(grid.n_elem, 1.0 / grid.n_elem, dtype=np.float64)
     dv_drho_phys[passive_void] = 0.0
 
+    f0_scale: float | None = None
+
     for p, beta in stages:
         eff_move = min(opt_cfg.move_limit, 0.2 / max(1.0, float(np.sqrt(beta / 4.0))))
+        if use_mma and beta >= 8.0:
+            eff_move = min(eff_move, 0.08 if beta >= 16.0 else 0.12)
         damping = 0.5 if beta < 8.0 else 0.35
         precond_cache.reset()
+        if mma is not None:
+            mma.reset_history()
         c_prev: float | None = None
         last_change = 1.0
 
@@ -311,43 +380,99 @@ def run_simp(
                 weighted_ce += w * r.elem_ce
 
             dc_dxi = -p * (rho_phys ** (p - 1.0)) * (E0 - E_min) * weighted_ce
-            dv_dxi = dv_drho_phys.copy()
-            if np.any(passive_void):
-                dc_dxi[passive_void] = 0.0
-                dv_dxi[passive_void] = 0.0
-
-            if oh_cache is not None:
-                dc_dproj = am_overhang_adjoint(dc_dxi, oh_cache)
-                dv_dproj = am_overhang_adjoint(dv_dxi, oh_cache)
-            else:
-                dc_dproj = dc_dxi
-                dv_dproj = dv_dxi
-
-            dc_drho = _symmetrize(dens_filter.chain_rule(dproj, dc_dproj), grid, opt_cfg.symmetry)
-            dv_drho = _symmetrize(dens_filter.chain_rule(dproj, dv_dproj), grid, opt_cfg.symmetry)
-
-            rho_next, rho_phys = oc.step(
-                rho=rho,
-                dc_drho=dc_drho,
-                dv_drho=dv_drho,
-                dens_filter=dens_filter,
-                grid=grid,
-                beta=beta,
-                eta=eta,
-                vol_frac=opt_cfg.volume_fraction,
-                passive_solid=passive_solid,
-                passive_void=passive_void,
-                move_limit=eff_move,
-                damping=damping,
-                symmetry=opt_cfg.symmetry,
-                am_overhang_axis=opt_cfg.am_overhang_axis,
+            dc_drho = _pullback_sensitivity(
+                dens_filter, grid, dproj, oh_cache, dc_dxi, passive_void, opt_cfg.symmetry
             )
+            dv_drho = _pullback_sensitivity(
+                dens_filter, grid, dproj, oh_cache, dv_drho_phys, passive_void, opt_cfg.symmetry
+            )
+
+            if use_mma and mma is not None:
+                if f0_scale is None:
+                    f0_scale = max(c, 1e-12)
+                if opt_cfg.objective == "min_compliance":
+                    df0 = dc_drho / f0_scale
+                    obj_val = c / f0_scale
+                else:
+                    df0 = dv_drho
+                    obj_val = float(np.mean(rho_phys))
+
+                con_vals: list[float] = []
+                con_grads: list[np.ndarray] = []
+                if opt_cfg.objective == "min_compliance":
+                    con_vals.append(float(np.mean(rho_phys)) / opt_cfg.volume_fraction - 1.0)
+                    con_grads.append(dv_drho / opt_cfg.volume_fraction)
+
+                if allowable is not None and c_norm is not None:
+                    for k, r in enumerate(results):
+                        se = pnorm_stress_and_adjoint(
+                            grid=grid,
+                            fea=fea,
+                            u=r.u,
+                            rho_phys=rho_phys,
+                            E_elem=E_elem,
+                            E0=E0,
+                            E_min=E_min,
+                            p_simp=p,
+                            fixed_dofs=fixed_dofs,
+                            stress_mask=stress_mask,
+                            p_norm=opt_cfg.stress_p_norm,
+                            q_relax=opt_cfg.stress_q_relax,
+                        )
+                        c_raw = se.max_relaxed_vm / max(se.sigma_pnorm, 1e-12)
+                        if total_iters == 1:
+                            c_norm[k] = float(np.clip(c_raw, 0.4, 1.5))
+                        else:
+                            c_norm[k] = float(np.clip(0.5 * c_raw + 0.5 * c_norm[k], 0.4, 1.5))
+
+                        ds_drho = _pullback_sensitivity(
+                            dens_filter,
+                            grid,
+                            dproj,
+                            oh_cache,
+                            se.dsigma_drho_phys,
+                            passive_void,
+                            opt_cfg.symmetry,
+                        )
+                        con_vals.append((c_norm[k] * se.sigma_pnorm) / allowable - 1.0)
+                        con_grads.append((c_norm[k] / allowable) * ds_drho)
+
+                rho_next = mma.update(
+                    xval=rho,
+                    xmin=xmin,
+                    xmax=xmax,
+                    df0dx=df0,
+                    fval=np.asarray(con_vals, dtype=np.float64),
+                    dfdx=np.vstack(con_grads),
+                    move_limit=eff_move,
+                )
+                rho_next = _symmetrize(rho_next, grid, opt_cfg.symmetry)
+                rho_next[passive_solid] = 1.0
+                rho_next[passive_void] = 0.0
+            else:
+                rho_next, _ = oc.step(
+                    rho=rho,
+                    dc_drho=dc_drho,
+                    dv_drho=dv_drho,
+                    dens_filter=dens_filter,
+                    grid=grid,
+                    beta=beta,
+                    eta=eta,
+                    vol_frac=opt_cfg.volume_fraction,
+                    passive_solid=passive_solid,
+                    passive_void=passive_void,
+                    move_limit=eff_move,
+                    damping=damping,
+                    symmetry=opt_cfg.symmetry,
+                    am_overhang_axis=opt_cfg.am_overhang_axis,
+                )
 
             last_change = float(np.max(np.abs(rho_next - rho)))
             rho = rho_next
 
-            rel_c_change = abs(c - c_prev) / max(c, 1e-30) if c_prev is not None else 1.0
-            c_prev = c
+            cur_metric = obj_val if use_mma else c
+            rel_c_change = abs(cur_metric - c_prev) / max(abs(cur_metric), 1e-30) if c_prev is not None else 1.0
+            c_prev = cur_metric
             if (stage_it >= 6 and last_change < opt_cfg.tol) or (
                 stage_it >= 10 and rel_c_change < 2e-4 and last_change < 0.04
             ):
@@ -379,23 +504,31 @@ def run_simp(
     vf_actual = float(np.mean(rho_phys))
     m_nd = discreteness_mnd(rho_phys)
 
-    if abs(vf_actual - opt_cfg.volume_fraction) > 0.02:
-        raise OptimizationError(
-            f"volume fraction drifted: got {vf_actual:.4f}, target {opt_cfg.volume_fraction:.4f}"
-        )
+    if opt_cfg.objective == "min_compliance":
+        if abs(vf_actual - opt_cfg.volume_fraction) > 0.02:
+            raise OptimizationError(
+                f"volume fraction drifted: got {vf_actual:.4f}, target {opt_cfg.volume_fraction:.4f}"
+            )
+    else:
+        if vf_actual <= 0.02 or vf_actual >= 0.98:
+            raise OptimizationError(f"min_mass produced degenerate volume fraction {vf_actual:.4f}")
+
     if m_nd > 5.0:
         raise OptimizationError(
             f"design stayed grey (M_nd = {m_nd:.2f}% > 5.0%) — bump beta_schedule or max_iters"
         )
 
-    # worst-case tip displacement (along each load's primary axis) and worst-case solid vM
     worst_disp_abs = 0.0
     worst_disp_signed = 0.0
     max_solid_vm = 0.0
+    interior_peak_vm = 0.0
     solid_mask = rho_phys >= 0.5
+    int_solid_mask = solid_mask & stress_mask
 
     for (lc, _), res in zip(load_pairs, final_results):
-        tip_nodes = grid.face_nodes(lc.face)
+        tip_nodes, _ = grid.region_nodes_and_weights(
+            lc.face, lc.region, lc.box_min_mm, lc.box_max_mm
+        )
         axis = int(np.argmax(np.abs(lc.force_n)))
         disp = float(np.mean(res.u[3 * tip_nodes + axis]))
         if abs(disp) >= worst_disp_abs:
@@ -405,6 +538,8 @@ def run_simp(
         _, _, gp_vm = compute_gauss_stresses(grid, res.u, E_final, spec.material.nu)
         if np.any(solid_mask):
             max_solid_vm = max(max_solid_vm, float(np.max(gp_vm[solid_mask])))
+        if np.any(int_solid_mask):
+            interior_peak_vm = max(interior_peak_vm, float(np.max(gp_vm[int_solid_mask])))
 
     sf = spec.material.yield_mpa / max_solid_vm if max_solid_vm > 0.0 else float("inf")
     eff = (initial_compliance / final_compliance) / vf_actual
@@ -417,8 +552,11 @@ def run_simp(
         greyness_mnd_pct=m_nd,
         tip_disp_mm=worst_disp_signed,
         max_solid_vm_mpa=max_solid_vm,
+        interior_peak_vm_mpa=interior_peak_vm,
         safety_factor=sf,
         stiffness_efficiency=eff,
+        optimizer_used="mma" if use_mma else "oc",
+        allowable_stress_mpa=allowable,
         n_components=n_comp,
         pruned_dust_voxels=pruned_dust,
         unsupported_overhangs=unsupported_oh,
