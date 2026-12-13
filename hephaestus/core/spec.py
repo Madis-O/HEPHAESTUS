@@ -13,7 +13,7 @@ VALID_LOAD_REGIONS = frozenset({"full_face", "bottom_edge", "mid_line"})
 VALID_AXES = frozenset({"x", "y", "z"})
 VALID_BUILD_DIRS = frozenset({"+x", "-x", "+y", "-y", "+z", "-z"})
 VALID_OPTIMIZERS = frozenset({"auto", "oc", "mma"})
-VALID_OBJECTIVES = frozenset({"min_compliance", "min_mass"})
+VALID_OBJECTIVES = frozenset({"min_compliance", "min_mass", "min_stress"})
 
 
 class SpecError(ValueError):
@@ -86,6 +86,7 @@ class OptimizeConfig:
     target_safety_factor: float | None = None
     stress_p_norm: float = 8.0
     stress_q_relax: float = 0.5
+    reinforce_max_rounds: int = 0
 
     @property
     def allowable_stress_mpa(self) -> float | None:
@@ -375,16 +376,26 @@ def load_spec(path: str | Path) -> Spec:
             "optimize.objective='min_mass' requires optimize.max_stress_mpa or optimize.target_safety_factor"
         )
 
+    reinforce_rounds = opt_raw.get("reinforce_max_rounds", 0)
+    if isinstance(reinforce_rounds, bool) or not isinstance(reinforce_rounds, int) or reinforce_rounds < 0:
+        raise SpecError(
+            f"optimize.reinforce_max_rounds must be int >= 0, got {reinforce_rounds!r}"
+        )
+    if reinforce_rounds > 0 and max_stress is None and objective != "min_stress":
+        raise SpecError(
+            "optimize.reinforce_max_rounds requires max_stress_mpa, target_safety_factor, or objective='min_stress'"
+        )
+
     opt_mode_raw = str(opt_raw.get("optimizer", "auto")).strip()
     if opt_mode_raw not in VALID_OPTIMIZERS:
         raise SpecError(
             f"optimize.optimizer must be one of {sorted(VALID_OPTIMIZERS)}, got {opt_mode_raw!r}"
         )
     if opt_mode_raw == "auto":
-        opt_mode = "mma" if (max_stress is not None or objective == "min_mass") else "oc"
+        opt_mode = "mma" if (max_stress is not None or objective in ("min_mass", "min_stress")) else "oc"
     else:
         opt_mode = opt_mode_raw
-    if opt_mode == "oc" and (max_stress is not None or objective == "min_mass"):
+    if opt_mode == "oc" and (max_stress is not None or objective in ("min_mass", "min_stress")):
         raise SpecError("OC optimizer only supports min_compliance without stress constraints; use optimizer='mma'")
 
     p_norm = _pos_float(opt_raw.get("stress_p_norm", 8.0), "optimize.stress_p_norm")
@@ -410,6 +421,7 @@ def load_spec(path: str | Path) -> Spec:
         target_safety_factor=target_sf,
         stress_p_norm=p_norm,
         stress_q_relax=q_relax,
+        reinforce_max_rounds=reinforce_rounds,
     )
 
     exp_raw = _require_section(raw, "export")

@@ -26,6 +26,7 @@ from hephaestus.modules.structural.fea import (
 )
 from hephaestus.modules.structural.filter import DensityFilter, heaviside_project
 from hephaestus.modules.structural.mma import MMAOptimizer
+from hephaestus.modules.structural.reinforce import reinforce_solid_hotspots
 from hephaestus.modules.structural.stress import pnorm_stress_and_adjoint
 
 
@@ -53,6 +54,10 @@ class SimpResult:
     total_iters: int
     runtime_s: float
     r_min_mm: float
+    reinforce_rounds: int = 0
+    reinforce_voxels_added: int = 0
+    reinforce_voxels_swapped: int = 0
+    pre_reinforce_vm_mpa: float | None = None
 
 
 def _symmetrize(arr_flat: np.ndarray, grid: VoxelGrid, axes: tuple[str, ...]) -> np.ndarray:
@@ -277,7 +282,7 @@ def run_simp(
     passive_vf = float(np.mean(passive_solid))
     void_vf = float(np.mean(passive_void))
 
-    if opt_cfg.objective == "min_compliance":
+    if opt_cfg.objective in ("min_compliance", "min_stress"):
         if passive_vf >= opt_cfg.volume_fraction:
             raise OptimizationError(
                 f"passive solid voxels use {passive_vf:.3f} >= target volume_fraction "
@@ -322,15 +327,18 @@ def run_simp(
     xmax[passive_void] = 0.0
 
     if use_mma:
-        n_con = (1 if opt_cfg.objective == "min_compliance" else 0) + (
-            n_loads if allowable is not None else 0
-        )
+        if opt_cfg.objective == "min_stress":
+            n_con = 1
+        elif opt_cfg.objective == "min_compliance":
+            n_con = 1 + (n_loads if allowable is not None else 0)
+        else:
+            n_con = n_loads
         mma = MMAOptimizer(
             n_vars=grid.n_elem,
             n_constraints=max(n_con, 1),
             move_limit=opt_cfg.move_limit,
         )
-        if allowable is not None:
+        if allowable is not None and opt_cfg.objective != "min_stress":
             c_norm = np.ones(n_loads, dtype=np.float64)
     else:
         oc = OCOptimizer() if optimizer is None else optimizer
@@ -342,10 +350,11 @@ def run_simp(
     dv_drho_phys[passive_void] = 0.0
 
     f0_scale: float | None = None
+    s0_scale: float | None = None
 
     for p, beta in stages:
         eff_move = min(opt_cfg.move_limit, 0.2 / max(1.0, float(np.sqrt(beta / 4.0))))
-        if use_mma and beta >= 8.0:
+        if use_mma and (beta >= 8.0 or opt_cfg.objective == "min_stress"):
             eff_move = min(eff_move, 0.08 if beta >= 16.0 else 0.12)
         if opt_cfg.objective == "min_mass":
             eff_move = min(eff_move, 0.06 if beta >= 16.0 else 0.10)
@@ -393,24 +402,13 @@ def run_simp(
             if use_mma and mma is not None:
                 if f0_scale is None:
                     f0_scale = max(c, 1e-12)
-                if opt_cfg.objective == "min_compliance":
-                    df0 = dc_drho / f0_scale
-                    obj_val = c / f0_scale
-                else:
-                    # tiny normalized compliance term keeps load-path gradients alive while stress is slack
-                    w_comp = 0.05
-                    comp_scale = max(initial_compliance, 1e-12)
-                    df0 = dv_drho + w_comp * (dc_drho / comp_scale)
-                    obj_val = float(np.mean(rho_phys)) + w_comp * (c / comp_scale)
-
                 con_vals: list[float] = []
                 con_grads: list[np.ndarray] = []
-                if opt_cfg.objective == "min_compliance":
-                    con_vals.append(float(np.mean(rho_phys)) / opt_cfg.volume_fraction - 1.0)
-                    con_grads.append(dv_drho / opt_cfg.volume_fraction)
 
-                if allowable is not None and c_norm is not None:
-                    for k, r in enumerate(results):
+                if opt_cfg.objective == "min_stress":
+                    s_tot = 0.0
+                    ds_tot = np.zeros(grid.n_elem, dtype=np.float64)
+                    for w, r in zip(load_weights, results):
                         se = pnorm_stress_and_adjoint(
                             grid=grid,
                             fea=fea,
@@ -425,12 +423,6 @@ def run_simp(
                             p_norm=opt_cfg.stress_p_norm,
                             q_relax=opt_cfg.stress_q_relax,
                         )
-                        c_raw = se.max_relaxed_vm / max(se.sigma_pnorm, 1e-12)
-                        if total_iters == 1:
-                            c_norm[k] = float(np.clip(c_raw, 0.4, 1.5))
-                        else:
-                            c_norm[k] = float(np.clip(0.5 * c_raw + 0.5 * c_norm[k], 0.4, 1.5))
-
                         ds_drho = _pullback_sensitivity(
                             dens_filter,
                             grid,
@@ -440,8 +432,62 @@ def run_simp(
                             passive_void,
                             opt_cfg.symmetry,
                         )
-                        con_vals.append((c_norm[k] * se.sigma_pnorm) / allowable - 1.0)
-                        con_grads.append((c_norm[k] / allowable) * ds_drho)
+                        s_tot += w * se.sigma_pnorm
+                        ds_tot += w * ds_drho
+                    if s0_scale is None:
+                        s0_scale = max(s_tot, 1e-12)
+                    w_comp = 0.05
+                    comp_scale = max(initial_compliance, 1e-12)
+                    obj_val = s_tot / s0_scale + w_comp * (c / comp_scale)
+                    df0 = ds_tot / s0_scale + w_comp * (dc_drho / comp_scale)
+                    con_vals.append(float(np.mean(rho_phys)) / opt_cfg.volume_fraction - 1.0)
+                    con_grads.append(dv_drho / opt_cfg.volume_fraction)
+                else:
+                    if opt_cfg.objective == "min_compliance":
+                        df0 = dc_drho / f0_scale
+                        obj_val = c / f0_scale
+                        con_vals.append(float(np.mean(rho_phys)) / opt_cfg.volume_fraction - 1.0)
+                        con_grads.append(dv_drho / opt_cfg.volume_fraction)
+                    else:
+                        # tiny normalized compliance term keeps load-path gradients alive while stress is slack
+                        w_comp = 0.05
+                        comp_scale = max(initial_compliance, 1e-12)
+                        df0 = dv_drho + w_comp * (dc_drho / comp_scale)
+                        obj_val = float(np.mean(rho_phys)) + w_comp * (c / comp_scale)
+
+                    if allowable is not None and c_norm is not None:
+                        for k, r in enumerate(results):
+                            se = pnorm_stress_and_adjoint(
+                                grid=grid,
+                                fea=fea,
+                                u=r.u,
+                                rho_phys=rho_phys,
+                                E_elem=E_elem,
+                                E0=E0,
+                                E_min=E_min,
+                                p_simp=p,
+                                fixed_dofs=fixed_dofs,
+                                stress_mask=stress_mask,
+                                p_norm=opt_cfg.stress_p_norm,
+                                q_relax=opt_cfg.stress_q_relax,
+                            )
+                            c_raw = se.max_relaxed_vm / max(se.sigma_pnorm, 1e-12)
+                            if total_iters == 1:
+                                c_norm[k] = float(np.clip(c_raw, 0.4, 1.5))
+                            else:
+                                c_norm[k] = float(np.clip(0.5 * c_raw + 0.5 * c_norm[k], 0.4, 1.5))
+
+                            ds_drho = _pullback_sensitivity(
+                                dens_filter,
+                                grid,
+                                dproj,
+                                oh_cache,
+                                se.dsigma_drho_phys,
+                                passive_void,
+                                opt_cfg.symmetry,
+                            )
+                            con_vals.append((c_norm[k] * se.sigma_pnorm) / allowable - 1.0)
+                            con_grads.append((c_norm[k] / allowable) * ds_drho)
 
                 rho_next = mma.update(
                     xval=rho,
@@ -493,6 +539,34 @@ def run_simp(
         rho_phys, grid, clamp_elems, load_elems
     )
 
+    rf_rounds = 0
+    rf_added = 0
+    rf_swapped = 0
+    pre_rf_vm: float | None = None
+    if opt_cfg.reinforce_max_rounds > 0:
+        rf = reinforce_solid_hotspots(
+            spec=spec,
+            grid=grid,
+            rho_phys=rho_phys,
+            passive_solid=passive_solid,
+            passive_void=passive_void,
+            clamp_elems=clamp_elems,
+            load_elems=load_elems,
+            stress_mask=stress_mask,
+            ke_unit=fea.ke_unit,
+            fixed_nodes=grid.boundary_nodes(spec.boundary),
+            load_vectors=load_vectors,
+        )
+        rho_phys = rf.rho_phys
+        rf_rounds = rf.rounds_run
+        rf_added = rf.voxels_added
+        rf_swapped = rf.voxels_swapped
+        pre_rf_vm = rf.initial_solid_vm_mpa
+        rho_phys, n_comp, pruned_more = _check_connectivity_and_prune(
+            rho_phys, grid, clamp_elems, load_elems
+        )
+        pruned_dust += pruned_more
+
     unsupported_oh: int | None = None
     if opt_cfg.am_overhang_axis is not None:
         unsupported_oh, _ = audit_overhang_45deg(rho_phys, grid, opt_cfg.am_overhang_axis)
@@ -510,7 +584,7 @@ def run_simp(
     vf_actual = float(np.mean(rho_phys))
     m_nd = discreteness_mnd(rho_phys)
 
-    if opt_cfg.objective == "min_compliance":
+    if opt_cfg.objective in ("min_compliance", "min_stress"):
         if abs(vf_actual - opt_cfg.volume_fraction) > 0.02:
             raise OptimizationError(
                 f"volume fraction drifted: got {vf_actual:.4f}, target {opt_cfg.volume_fraction:.4f}"
@@ -569,4 +643,8 @@ def run_simp(
         total_iters=total_iters,
         runtime_s=time.perf_counter() - t0,
         r_min_mm=dens_filter.r_min_mm,
+        reinforce_rounds=rf_rounds,
+        reinforce_voxels_added=rf_added,
+        reinforce_voxels_swapped=rf_swapped,
+        pre_reinforce_vm_mpa=pre_rf_vm,
     )

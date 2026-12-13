@@ -37,12 +37,12 @@ max_mm = [80.0, 80.0, 12.0]
 
 [optimize]
 optimizer = "mma"
-objective = "min_compliance"
+objective = "min_stress"
 volume_fraction = 0.35
 min_thickness_mm = 8.0
-max_stress_mpa = 95.0
-stress_p_norm = 8.0
+stress_p_norm = 12.0
 stress_q_relax = 0.5
+reinforce_max_rounds = 12
 penalty_schedule = [1.0, 2.0, 3.0]
 beta_schedule = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0]
 max_iters_per_stage = 35

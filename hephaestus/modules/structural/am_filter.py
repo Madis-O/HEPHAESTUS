@@ -52,7 +52,7 @@ def am_overhang_filter(
     grid: VoxelGrid,
     build_axis: str,
     alpha: float = 20.0,
-    eps_min: float = 1e-4,
+    eps_min: float = 1e-7,
 ) -> tuple[np.ndarray, OverhangCache]:
     """forward layer-by-layer 45-degree printable density filter (layer 0 = build plate)."""
     axis_idx, flip_dir = _parse_build_axis(build_axis)
@@ -66,8 +66,6 @@ def am_overhang_filter(
     s_vals_list: list[np.ndarray] = [np.empty(0)]
     da_list: list[np.ndarray] = [np.empty(0)]
     db_list: list[np.ndarray] = [np.empty(0)]
-
-    sqrt_eps = float(np.sqrt(eps_min))
 
     for k in range(1, n_layers):
         prev = xi[k - 1]
@@ -90,16 +88,19 @@ def am_overhang_filter(
         w = exp_s / np.sum(exp_s, axis=0, keepdims=True)
         S = np.sum(w * s_foot, axis=0)
 
+        # strict conservative smooth min (< min(a, S)) so 0.499 support can never push xi >= 0.5
         a = rho_lay[k]
         diff = a - S
         root = np.sqrt(diff * diff + eps_min)
-        xi[k] = np.clip(0.5 * (a + S - root + sqrt_eps), 0.0, 1.0)
+        xi_raw = 0.5 * (a + S - root)
+        active = (xi_raw > 0.0) & (xi_raw < 1.0)
+        xi[k] = np.clip(xi_raw, 0.0, 1.0)
 
         s_foot_list.append(s_foot)
         w_list.append(w)
         s_vals_list.append(S)
-        da_list.append(0.5 * (1.0 - diff / root))
-        db_list.append(0.5 * (1.0 + diff / root))
+        da_list.append(np.where(active, 0.5 * (1.0 - diff / root), 0.0))
+        db_list.append(np.where(active, 0.5 * (1.0 + diff / root), 0.0))
 
     cache = OverhangCache(
         grid=grid,

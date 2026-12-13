@@ -23,10 +23,10 @@ After SIMP finishes, HEPHAESTUS strips out every `1e-9` void voxel and sends the
 | Spec | Mesh | Pre-gate (disp / vM) | SIMP | Greyness `M_nd` | Stiffness/gram | Solid-only `ccx` gap | STL leaks / drift |
 |---|---|---|---|---|---|---|---|
 | `cantilever.toml` | `30x10x5` (1.5k vox, 4 mm) | `0.0000%` / `0.0000%` | 185 iters (22.37s) | `0.59%` | `1.25x` | `0.66%` (528 elems, 0.14s) | `0` / `0.003%` |
-| `cantilever_am.toml` | `30x10x5` (45 deg AM `+y`, `z` sym) | `0.0000%` / `0.0000%` | 240 iters (31.90s) | `1.29%` | `1.44x` | `0.85%` (523 elems, 0.14s) | `0` / `0.071%` (`0` bad overhangs) |
+| `cantilever_am.toml` | `30x10x5` (45 deg AM `+y`, `z` sym) | `0.0000%` / `0.0000%` | 240 iters (33.81s) | `0.68%` | `1.45x` | `1.13%` (526 elems, 0.14s) | `0` / `0.004%` (`0` bad overhangs) |
 | `bracket_multiload.toml` | `20x15x5` (2 opposing loads + bore) | `0.0000%` / `0.0000%` | 180 iters (36.09s) | `0.22%` | `0.94x` | `0.08%` (526 elems, 0.24s) | `0` / `0.004%` |
-| `l_bracket_stress.toml` | `20x20x3` (1.2k vox, MMA stress) | skipped (cutout) | 268 iters (47.68s) | `0.24%` | `1.75x` | `0.18%` (420 elems, 0.13s, `126.76 MPa`) | `0` / `0.001%` |
-| `mac_leg_link.toml` | `40x10x4` (1.6k vox, min-mass + 2 bores) | skipped (`min_mass`) | 280 iters (43.88s) | `4.70%` | `1.10x` (`49.9%` vol) | `1.02%` (798 elems, 0.30s, `SF 2.90x`) | `0` / `0.004%` |
+| `l_bracket_stress.toml` | `20x20x3` (1.2k vox, MMA `min_stress`) | skipped (cutout) | 270 iters (48.40s) | `0.43%` | `1.84x` | `0.92%` (420 elems, 0.21s, `110.74 MPa`) | `0` / `0.003%` |
+| `mac_leg_link.toml` | `40x10x4` (1.6k vox, `min_mass` + RSI loop) | skipped (`min_mass`) | 279 iters + 15 RSI (47.53s) | `2.30%` | `1.16x` (`53.6%` vol) | `4.04%` (862 elems, 0.37s, `SF 4.42x`) | `0` / `0.001%` |
 | `cantilever_2mm.toml` | `60x20x10` (12k vox, 2 mm, 42k DOFs) | skipped (`12k` pre-gate) | 136 iters (58.73s) | `0.01%` | `1.47x` | `0.00%` (4,200 elems, 0.69s) | `0` / `0.000%` |
 
 **C99/OpenMP MGCG single-solve scaling (`1e-9` SIMP shell contrast, zero global `K` in RAM):**
@@ -40,8 +40,8 @@ After SIMP finishes, HEPHAESTUS strips out every `1e-9` void voxel and sends the
 
 **Read this honestly:**
 - Standard scalar AMG choked at `9.17s` per solve on 12k voxels under `1e-9` void contrast. Moving to `BSR(3x3)` + rigid-body modes dropped `12k` SIMP to `156.65s`, and porting the hot loops to matrix-free C99/OpenMP geometric multigrid (`MGCG`) cut it down to `58.73s`.
-- On `l_bracket_stress.toml` (sharp 90 deg corner), stress-constrained `MMA` (`8`-Gauss-point P-norm + adjoint) cut CalculiX solid-only peak von Mises from `131.1 MPa` (`OC`) down to `126.76 MPa` at the same `35%` mass, while `95 MPa` wasn't physically reachable at `35%` on a 12 mm thick L-leg.
-- On `mac_leg_link.toml`, `min_mass` shed half the block (`49.89%` mass) around two Z bearing bores under two independent stance/brake loads, landing at `SF 2.90x` (`95.26 MPa` in CalculiX) vs the `4.0x` target (`69 MPa`) once `tanh` sharpened to `beta=32`. Still a massive jump from blind compliance, and gives a clean target to tighten next.
+- On `l_bracket_stress.toml` (sharp 90 deg corner), `objective = "min_stress"` (`MMA` + deterministic 1D dual bisection + 8-GP P-norm adjoint) cuts solid-only CalculiX peak von Mises from `131.14 MPa` (`OC`) down to **`110.74 MPa` (`-15.6%`)** at the same `35%` mass.
+- On `mac_leg_link.toml`, `min_mass` + closed-loop solid-only FEA reinforcement (`reinforce.py`) strips void glue, solves the pure-solid skeleton, diffuses outer-fiber bending stress inward, and adds `+154` targeted symmetric voxels across 15 rounds: dropping solid CalculiX stress from `119.11 MPa` down to **`62.51 MPa` (`SF 4.42x` vs `4.0x` target)** at `53.6%` mass.
 - `bracket_multiload` scores `0.94x` stiffness/gram against its full-with-hole baseline because punching a 24 mm keep-out bore right through the middle AND loading it in two opposing directions leaves very little slack at 35% mass.
 - Still linear elastic single-material atm, no `modules/thermal` or `modules/fluids` yet.
 
@@ -94,7 +94,7 @@ hephaestus mcp --print-config   # prints Claude Code one-liner + Cursor/VS Code 
 Hard boundaries between layers (`core/` knows zero physics so thermal and fluids can drop into `modules/` later without ripping the guts out):
 
 - `hephaestus/core/`: `tomllib` spec loader, `C3D8` voxel grid + region masks, TYTO cards + JSON, watertight STL writer/reader + auditor.
-- `hephaestus/modules/structural/`: `C3D8` element math, `c3d8_kernel.c` + `mgcg.py` + `fea.py`, `stress.py` + `mma.py`, CalculiX `.inp`/`.dat` bridge, pre/post CalculiX gates, cone filter + `tanh` projection, Langelaar 45 deg AM overhang filter, multi-load SIMP + OC.
+- `hephaestus/modules/structural/`: `C3D8` element math, `c3d8_kernel.c` + `mgcg.py` + `fea.py`, `stress.py` + `mma.py` + `reinforce.py`, CalculiX `.inp`/`.dat` bridge, pre/post CalculiX gates, cone filter + `tanh` projection, Langelaar 45 deg AM overhang filter, multi-load SIMP + OC.
 - `hephaestus/api.py` + `hephaestus/mcp_server.py` + `hephaestus/cli.py`: shared engine API, zero-dep STDIO MCP server, and CLI.
 
 <a href="https://nullsec.nl">

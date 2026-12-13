@@ -112,34 +112,63 @@ class MMAOptimizer:
 
         c_pen = self.c_penalty
 
-        def _neg_dual(lam: np.ndarray) -> tuple[float, np.ndarray]:
-            p_lam = p0 + lam @ P
-            q_lam = q0 + lam @ Q
-            sp = np.sqrt(np.maximum(p_lam, 0.0))
-            sq = np.sqrt(np.maximum(q_lam, 0.0))
-            denom = np.maximum(sp + sq, 1e-30)
-            x_star = np.clip((sp * low + sq * upp) / denom, alpha, beta)
+        if self.n_constraints == 1:
+            p_0, q_0, b_0 = P[0], Q[0], float(b[0])
 
-            ux = upp - x_star
-            xl = x_star - low
-            y_star = np.maximum(0.0, lam - c_pen)
+            def _grad_1d(lam_s: float) -> float:
+                pl = p0 + lam_s * p_0
+                ql = q0 + lam_s * q_0
+                sp = np.sqrt(np.maximum(pl, 0.0))
+                sq = np.sqrt(np.maximum(ql, 0.0))
+                xs = np.clip((sp * low + sq * upp) / np.maximum(sp + sq, 1e-30), alpha, beta)
+                return float(np.dot(p_0, 1.0 / (upp - xs)) + np.dot(q_0, 1.0 / (xs - low)) - b_0 - max(0.0, lam_s - c_pen))
 
-            dual_val = float(
-                np.sum(p_lam / ux + q_lam / xl) - np.dot(lam, b) - 0.5 * np.sum(y_star * y_star)
+            # monotone 1D concave dual: deterministic across OpenBLAS/Accelerate
+            if _grad_1d(0.0) <= 0.0:
+                lam_star = np.array([0.0], dtype=np.float64)
+            else:
+                lo, hi = 0.0, 1.0
+                while _grad_1d(hi) > 0.0 and hi < 1e12:
+                    lo = hi
+                    hi *= 2.0
+                for _ in range(64):
+                    mid = 0.5 * (lo + hi)
+                    if _grad_1d(mid) > 0.0:
+                        lo = mid
+                    else:
+                        hi = mid
+                    if (hi - lo) <= 1e-12 * max(1.0, hi):
+                        break
+                lam_star = np.array([0.5 * (lo + hi)], dtype=np.float64)
+        else:
+            def _neg_dual(lam: np.ndarray) -> tuple[float, np.ndarray]:
+                p_lam = p0 + lam @ P
+                q_lam = q0 + lam @ Q
+                sp = np.sqrt(np.maximum(p_lam, 0.0))
+                sq = np.sqrt(np.maximum(q_lam, 0.0))
+                denom = np.maximum(sp + sq, 1e-30)
+                x_star = np.clip((sp * low + sq * upp) / denom, alpha, beta)
+
+                ux = upp - x_star
+                xl = x_star - low
+                y_star = np.maximum(0.0, lam - c_pen)
+
+                dual_val = float(
+                    np.sum(p_lam / ux + q_lam / xl) - np.dot(lam, b) - 0.5 * np.sum(y_star * y_star)
+                )
+                grad_w = P @ (1.0 / ux) + Q @ (1.0 / xl) - b - y_star
+                return -dual_val, -grad_w
+
+            lam0 = np.ones(self.n_constraints, dtype=np.float64)
+            opt = minimize(
+                _neg_dual,
+                lam0,
+                method="L-BFGS-B",
+                jac=True,
+                bounds=[(0.0, None)] * self.n_constraints,
+                options={"ftol": 1e-14, "gtol": 1e-11, "maxiter": 800},
             )
-            grad_w = P @ (1.0 / ux) + Q @ (1.0 / xl) - b - y_star
-            return -dual_val, -grad_w
-
-        lam0 = np.ones(self.n_constraints, dtype=np.float64)
-        opt = minimize(
-            _neg_dual,
-            lam0,
-            method="L-BFGS-B",
-            jac=True,
-            bounds=[(0.0, None)] * self.n_constraints,
-            options={"ftol": 1e-13, "gtol": 1e-10, "maxiter": 500},
-        )
-        lam_star = np.maximum(opt.x, 0.0)
+            lam_star = np.maximum(opt.x, 0.0)
 
         p_lam = p0 + lam_star @ P
         q_lam = q0 + lam_star @ Q

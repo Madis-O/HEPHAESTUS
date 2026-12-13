@@ -69,6 +69,31 @@ def _print_simp_card(res: SimpResult, spec_name: str, material_name: str) -> Non
     opt_str = res.optimizer_used
     if res.allowable_stress_mpa is not None:
         opt_str += f" (stress <= {res.allowable_stress_mpa:.1f} MPa)"
+    fields = [
+        ("material", material_name),
+        ("solver", opt_str),
+        ("vol frac", f"{res.volume_fraction * 100:.2f}%"),
+        ("greyness", f"{res.greyness_mnd_pct:.2f}%  (gate <= 5.0%)"),
+        ("filter r", f"{res.r_min_mm:.2f} mm"),
+        ("comp c", f"{res.initial_compliance:.2f} (full) -> {res.final_compliance:.2f} N*mm ({ratio:.2f}x)"),
+        ("eff/gram", f"{res.stiffness_efficiency:.2f}x vs solid block"),
+        ("topo", f"components={res.n_components}, pruned_dust={res.pruned_dust_voxels}{oh_str}"),
+        ("tip disp", f"{res.tip_disp_mm:.6f} mm"),
+        (
+            "peak vM",
+            f"{res.max_solid_vm_mpa:.2f} MPa global / {res.interior_peak_vm_mpa:.2f} MPa interior  "
+            f"(SF {res.safety_factor:.2f}x)",
+        ),
+    ]
+    if res.reinforce_rounds > 0 and res.pre_reinforce_vm_mpa is not None:
+        fields.append(
+            (
+                "reinforce",
+                f"{res.reinforce_rounds} rounds (+{res.reinforce_voxels_added} add, "
+                f"{res.reinforce_voxels_swapped} swap, {res.pre_reinforce_vm_mpa:.1f} -> {res.max_solid_vm_mpa:.1f} MPa)",
+            )
+        )
+    fields.append(("iters", f"{res.total_iters} ({res.runtime_s:.2f}s)"))
     print_card(
         tag="DONE",
         title=f"simp topopt ({spec_name})",
@@ -76,23 +101,7 @@ def _print_simp_card(res: SimpResult, spec_name: str, material_name: str) -> Non
             f"{res.volume_fraction * 100:.1f}% material kept ({res.optimizer_used}), "
             f"greyness M_nd={res.greyness_mnd_pct:.2f}%, {res.total_iters} iters in {res.runtime_s:.2f}s"
         ),
-        fields=[
-            ("material", material_name),
-            ("solver", opt_str),
-            ("vol frac", f"{res.volume_fraction * 100:.2f}%"),
-            ("greyness", f"{res.greyness_mnd_pct:.2f}%  (gate <= 5.0%)"),
-            ("filter r", f"{res.r_min_mm:.2f} mm"),
-            ("comp c", f"{res.initial_compliance:.2f} (full) -> {res.final_compliance:.2f} N*mm ({ratio:.2f}x)"),
-            ("eff/gram", f"{res.stiffness_efficiency:.2f}x vs solid block"),
-            ("topo", f"components={res.n_components}, pruned_dust={res.pruned_dust_voxels}{oh_str}"),
-            ("tip disp", f"{res.tip_disp_mm:.6f} mm"),
-            (
-                "peak vM",
-                f"{res.max_solid_vm_mpa:.2f} MPa global / {res.interior_peak_vm_mpa:.2f} MPa interior  "
-                f"(SF {res.safety_factor:.2f}x)",
-            ),
-            ("iters", f"{res.total_iters} ({res.runtime_s:.2f}s)"),
-        ],
+        fields=fields,
     )
 
 

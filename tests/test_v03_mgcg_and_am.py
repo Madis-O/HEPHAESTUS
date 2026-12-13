@@ -80,6 +80,17 @@ class V03MgcgAndAmTests(unittest.TestCase):
         z_asym = float(np.max(np.abs(vol - vol[:, :, ::-1])))
         self.assertLess(z_asym, 1e-6)
 
+    def test_am_overhang_strictly_blocks_near_threshold_support(self) -> None:
+        grid = VoxelGrid(3, 3, 3, dx=2.0)
+        rho_3d = np.zeros((3, 3, 3), dtype=np.float64)
+        rho_3d[:, 0, :] = 0.499
+        rho_3d[:, 1, :] = 1.0
+        xi, _ = am_overhang_filter(np.ascontiguousarray(rho_3d.reshape(-1, order="F")), grid, "+y")
+        xi_3d = np.reshape(xi, (3, 3, 3), order="F")
+        self.assertLess(float(np.max(xi_3d[:, 1, :])), 0.5)
+        bad, _ = audit_overhang_45deg(xi, grid, "+y")
+        self.assertEqual(bad, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

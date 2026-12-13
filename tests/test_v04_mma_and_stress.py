@@ -87,7 +87,13 @@ class V04MmaAndStressTests(unittest.TestCase):
         s_mma = load_spec(Path(__file__).resolve().parents[1] / "specs" / "l_bracket_stress.toml")
         s_oc = dataclasses.replace(
             s_mma,
-            optimize=dataclasses.replace(s_mma.optimize, optimizer="oc", max_stress_mpa=None),
+            optimize=dataclasses.replace(
+                s_mma.optimize,
+                optimizer="oc",
+                objective="min_compliance",
+                max_stress_mpa=None,
+                reinforce_max_rounds=0,
+            ),
         )
         r_oc = run_simp(s_oc)
         r_mma = run_simp(s_mma)
@@ -95,12 +101,12 @@ class V04MmaAndStressTests(unittest.TestCase):
         ds = s_mma.design_space
         grid = VoxelGrid(ds.nx, ds.ny, ds.nz, ds.voxel_mm)
         self.assertLessEqual(r_mma.greyness_mnd_pct, 5.0)
-        self.assertLess(r_mma.interior_peak_vm_mpa, r_oc.interior_peak_vm_mpa)
+        self.assertLess(r_mma.interior_peak_vm_mpa, r_oc.interior_peak_vm_mpa * 0.90)
 
         if has_ccx():
             v_oc = verify_optimized_with_calculix(s_oc, grid, r_oc)
             v_mma = verify_optimized_with_calculix(s_mma, grid, r_mma)
-            self.assertLess(v_mma.ccx_max_vm_mpa, v_oc.ccx_max_vm_mpa)
+            self.assertLess(v_mma.ccx_max_vm_mpa, v_oc.ccx_max_vm_mpa * 0.90)
 
 
 if __name__ == "__main__":
