@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hephaestus"
+version = "0.1.0"
+description = "open-source generative engineering engine built from scratch"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26",
+    "scipy>=1.11",
+    "pyamg>=5.0",
+    "scikit-image>=0.22",
+]
+
+[project.scripts]
+hephaestus = "hephaestus.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["hephaestus*"]

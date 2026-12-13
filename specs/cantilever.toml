@@ -1,0 +1,40 @@
+# cantilever-v01 — the classic sanity test before anything fancy gets built.
+# units everywhere: mm, N, MPa (= N/mm^2).
+
+[meta]
+name = "cantilever-v01"
+
+[design_space]
+length_mm = 120.0
+height_mm = 40.0
+width_mm = 20.0
+voxel_mm = 4.0       # 30x10x5 = 1,500 voxels. dial to 2.0 later (12,000 voxels) via AMG-PCG
+
+[material]
+name = "Al6061-T6"
+E_mpa = 68900.0
+nu = 0.33
+yield_mpa = 276.0
+
+[boundary]
+fixed_face = "x_min"
+
+# list of load cases so Mac's legs (multi-load) drop straight into the same format later
+[[loads]]
+name = "tip_down"
+face = "x_max"
+region = "full_face"
+force_n = [0.0, -1000.0, 0.0]
+
+[optimize]
+volume_fraction = 0.35
+min_thickness_mm = 8.0
+penalty_schedule = [1.0, 2.0, 3.0]
+beta_schedule = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0]
+max_iters_per_stage = 30
+move_limit = 0.2
+tol = 0.01
+
+[export]
+stl_path = "out/cantilever.stl"
+max_volume_drift_pct = 2.0

@@ -1,0 +1,164 @@
+#grid.py  structured 3D hex voxel mesh
+# maps (ix, iy, iz) coords to CalculiX C3D8 node/element IDs so zero remapping is needed.
+
+from __future__ import annotations
+
+import numpy as np
+
+
+class VoxelGrid:
+    """regular cartesian brick grid using exact Abaqus/CalculiX C3D8 local node ordering."""
+
+    def __init__(self, nx: int, ny: int, nz: int, dx: float, dy: float | None = None, dz: float | None = None):
+        if nx < 1 or ny < 1 or nz < 1:
+            raise ValueError(f"grid counts must be >= 1, got ({nx}, {ny}, {nz})")
+        self.nx = int(nx)
+        self.ny = int(ny)
+        self.nz = int(nz)
+        self.dx = float(dx)
+        self.dy = float(dx if dy is None else dy)
+        self.dz = float(dx if dz is None else dz)
+        if self.dx <= 0.0 or self.dy <= 0.0 or self.dz <= 0.0:
+            raise ValueError(f"voxel sizes must be > 0, got ({self.dx}, {self.dy}, {self.dz})")
+
+        self.lx = self.nx * self.dx
+        self.ly = self.ny * self.dy
+        self.lz = self.nz * self.dz
+
+        self.n_nodes = (self.nx + 1) * (self.ny + 1) * (self.nz + 1)
+        self.n_elem = self.nx * self.ny * self.nz
+        self.n_dof = 3 * self.n_nodes
+        self.elem_volume = self.dx * self.dy * self.dz
+
+        # x fastest, then y, then z (matches Fortran order on (nx, ny, nz))
+        iz, iy, ix = np.meshgrid(
+            np.arange(self.nz + 1, dtype=np.int64),
+            np.arange(self.ny + 1, dtype=np.int64),
+            np.arange(self.nx + 1, dtype=np.int64),
+            indexing="ij",
+        )
+        self.node_ijk = np.column_stack((ix.ravel(), iy.ravel(), iz.ravel()))
+        self.node_coords = np.column_stack(
+            (
+                self.node_ijk[:, 0] * self.dx,
+                self.node_ijk[:, 1] * self.dy,
+                self.node_ijk[:, 2] * self.dz,
+            )
+        ).astype(np.float64)
+
+        ez, ey, ex = np.meshgrid(
+            np.arange(self.nz, dtype=np.int64),
+            np.arange(self.ny, dtype=np.int64),
+            np.arange(self.nx, dtype=np.int64),
+            indexing="ij",
+        )
+        self.elem_ijk = np.column_stack((ex.ravel(), ey.ravel(), ez.ravel()))
+        self.elem_centers = np.column_stack(
+            (
+                (self.elem_ijk[:, 0] + 0.5) * self.dx,
+                (self.elem_ijk[:, 1] + 0.5) * self.dy,
+                (self.elem_ijk[:, 2] + 0.5) * self.dz,
+            )
+        ).astype(np.float64)
+
+        # exact C3D8 vertex order: bottom face CCW (z0), then top face CCW (z1)
+        # keeping this identical to CalculiX means .inp export is literally +1 on node IDs.
+        ex_v = self.elem_ijk[:, 0]
+        ey_v = self.elem_ijk[:, 1]
+        ez_v = self.elem_ijk[:, 2]
+        self.elem_nodes = np.column_stack(
+            (
+                self.node_id(ex_v, ey_v, ez_v),
+                self.node_id(ex_v + 1, ey_v, ez_v),
+                self.node_id(ex_v + 1, ey_v + 1, ez_v),
+                self.node_id(ex_v, ey_v + 1, ez_v),
+                self.node_id(ex_v, ey_v, ez_v + 1),
+                self.node_id(ex_v + 1, ey_v, ez_v + 1),
+                self.node_id(ex_v + 1, ey_v + 1, ez_v + 1),
+                self.node_id(ex_v, ey_v + 1, ez_v + 1),
+            )
+        )
+
+        # 24 DOFs per element: [u1x, u1y, u1z, u2x, u2y, u2z, ...]
+        dofs = np.empty((self.n_elem, 24), dtype=np.int64)
+        for k in range(8):
+            nid = self.elem_nodes[:, k]
+            dofs[:, 3 * k + 0] = 3 * nid
+            dofs[:, 3 * k + 1] = 3 * nid + 1
+            dofs[:, 3 * k + 2] = 3 * nid + 2
+        self.elem_dofs = dofs
+
+    def node_id(self, ix: np.ndarray | int, iy: np.ndarray | int, iz: np.ndarray | int):
+        return ix + (self.nx + 1) * (iy + (self.ny + 1) * iz)
+
+    def elem_id(self, ex: np.ndarray | int, ey: np.ndarray | int, ez: np.ndarray | int):
+        return ex + self.nx * (ey + self.ny * ez)
+
+    def face_nodes(self, face: str) -> np.ndarray:
+        """return 0-based node IDs sitting on a given outer box face."""
+        ijk = self.node_ijk
+        mask = {
+            "x_min": ijk[:, 0] == 0,
+            "x_max": ijk[:, 0] == self.nx,
+            "y_min": ijk[:, 1] == 0,
+            "y_max": ijk[:, 1] == self.ny,
+            "z_min": ijk[:, 2] == 0,
+            "z_max": ijk[:, 2] == self.nz,
+        }.get(face)
+        if mask is None:
+            raise ValueError(f"unknown face {face!r}")
+        return np.flatnonzero(mask)
+
+    def face_elements(self, face: str) -> np.ndarray:
+        """return 0-based element IDs touching a given outer box face."""
+        ijk = self.elem_ijk
+        mask = {
+            "x_min": ijk[:, 0] == 0,
+            "x_max": ijk[:, 0] == self.nx - 1,
+            "y_min": ijk[:, 1] == 0,
+            "y_max": ijk[:, 1] == self.ny - 1,
+            "z_min": ijk[:, 2] == 0,
+            "z_max": ijk[:, 2] == self.nz - 1,
+        }.get(face)
+        if mask is None:
+            raise ValueError(f"unknown face {face!r}")
+        return np.flatnonzero(mask)
+
+    def region_nodes_and_weights(self, face: str, region: str) -> tuple[np.ndarray, np.ndarray]:
+        """return (node_ids, normalized_weights) for distributing a total load over a face region."""
+        nodes = self.face_nodes(face)
+        ijk = self.node_ijk[nodes]
+
+        # pick the two in-plane axes (u, v) and their grid max indices
+        axis = face[0]
+        if axis == "x":
+            u, v = ijk[:, 1], ijk[:, 2]
+            u_max, v_max = self.ny, self.nz
+        elif axis == "y":
+            u, v = ijk[:, 0], ijk[:, 2]
+            u_max, v_max = self.nx, self.nz
+        else:
+            u, v = ijk[:, 0], ijk[:, 1]
+            u_max, v_max = self.nx, self.ny
+
+        if region == "full_face":
+            # bilinear quad tributary weights: interior=1, edge=0.5, corner=0.25
+            # matches uniform surface traction without spiking corners.
+            wu = np.where((u == 0) | (u == u_max), 0.5, 1.0)
+            wv = np.where((v == 0) | (v == v_max), 0.5, 1.0)
+            weights = wu * wv
+        elif region == "bottom_edge":
+            sel = nodes[u == 0]
+            weights = np.ones(len(sel), dtype=np.float64)
+            nodes = sel
+        elif region == "mid_line":
+            target_u = u_max // 2
+            sel = nodes[u == target_u]
+            weights = np.ones(len(sel), dtype=np.float64)
+            nodes = sel
+        else:
+            raise ValueError(f"unknown load region {region!r}")
+
+        if len(nodes) == 0:
+            raise ValueError(f"no nodes selected for face={face!r}, region={region!r}")
+        return nodes, weights / np.sum(weights)
