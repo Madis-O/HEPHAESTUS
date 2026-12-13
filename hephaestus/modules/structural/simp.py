@@ -200,12 +200,13 @@ def _build_passive_masks(
             f"{int(np.sum(overlap))} voxels are marked both keep_in/support and keep_out"
         )
 
-    # stress evaluation excludes void cutouts and 1-ring BC singularity nodes
-    bc_nodes = np.unique(np.concatenate((clamp_nodes, np.array(sorted(load_nodes), dtype=np.int64))))
-    bc_buffer = np.isin(grid.elem_nodes, bc_nodes).any(axis=1)
-    stress_mask = (~passive_void) & (~bc_buffer)
+    # stress evaluation excludes void cutouts and the exact clamped/loaded elements themselves
+    # (no wide 1-ring buffer so MMA can't sneak a hot thin neck just outside the BC elements)
+    _ = clamp_nodes
+    is_bc = np.isin(np.arange(grid.n_elem), clamp_elems) | np.isin(np.arange(grid.n_elem), load_elems)
+    stress_mask = (~passive_void) & (~is_bc)
     if not np.any(stress_mask):
-        stress_mask = (~passive_void) & (~np.isin(np.arange(grid.n_elem), clamp_elems))
+        stress_mask = ~passive_void
 
     return passive_solid, passive_void, clamp_elems, load_elems, stress_mask
 
@@ -346,6 +347,8 @@ def run_simp(
         eff_move = min(opt_cfg.move_limit, 0.2 / max(1.0, float(np.sqrt(beta / 4.0))))
         if use_mma and beta >= 8.0:
             eff_move = min(eff_move, 0.08 if beta >= 16.0 else 0.12)
+        if opt_cfg.objective == "min_mass":
+            eff_move = min(eff_move, 0.06 if beta >= 16.0 else 0.10)
         damping = 0.5 if beta < 8.0 else 0.35
         precond_cache.reset()
         if mma is not None:
@@ -394,8 +397,11 @@ def run_simp(
                     df0 = dc_drho / f0_scale
                     obj_val = c / f0_scale
                 else:
-                    df0 = dv_drho
-                    obj_val = float(np.mean(rho_phys))
+                    # tiny normalized compliance term keeps load-path gradients alive while stress is slack
+                    w_comp = 0.05
+                    comp_scale = max(initial_compliance, 1e-12)
+                    df0 = dv_drho + w_comp * (dc_drho / comp_scale)
+                    obj_val = float(np.mean(rho_phys)) + w_comp * (c / comp_scale)
 
                 con_vals: list[float] = []
                 con_grads: list[np.ndarray] = []
