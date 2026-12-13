@@ -26,7 +26,7 @@ After SIMP finishes, HEPHAESTUS strips out every `1e-9` void voxel and sends the
 | `cantilever_am.toml` | `30x10x5` (45 deg AM `+y`, `z` sym) | `0.0000%` / `0.0000%` | 240 iters (33.81s) | `0.68%` | `1.45x` | `1.13%` (526 elems, 0.14s) | `0` / `0.004%` (`0` bad overhangs) |
 | `bracket_multiload.toml` | `20x15x5` (2 opposing loads + bore) | `0.0000%` / `0.0000%` | 180 iters (36.09s) | `0.22%` | `0.94x` | `0.08%` (526 elems, 0.24s) | `0` / `0.004%` |
 | `l_bracket_stress.toml` | `20x20x3` (1.2k vox, MMA `min_stress`) | skipped (cutout) | 270 iters (48.40s) | `0.43%` | `1.84x` | `0.92%` (420 elems, 0.21s, `110.74 MPa`) | `0` / `0.003%` |
-| `mac_leg_link.toml` | `40x10x4` (1.6k vox, `min_mass` + RSI loop) | skipped (`min_mass`) | 279 iters + 15 RSI (47.53s) | `2.30%` | `1.16x` (`53.6%` vol) | `4.04%` (862 elems, 0.37s, `SF 4.42x`) | `0` / `0.001%` |
+| `mac_leg_link.toml` | `40x10x4` (1.6k vox, `min_mass` + RSI loop) | skipped (`min_mass`) | 279 iters + 15 RSI (43.41s) | `0.00%` | `1.18x` (`53.9%` vol) | `0.00%` (862 elems, 0.32s, `SF 4.42x`) | `0` / `0.001%` |
 | `cantilever_2mm.toml` | `60x20x10` (12k vox, 2 mm, 42k DOFs) | skipped (`12k` pre-gate) | 136 iters (58.73s) | `0.01%` | `1.47x` | `0.00%` (4,200 elems, 0.69s) | `0` / `0.000%` |
 
 **C99/OpenMP MGCG single-solve scaling (`1e-9` SIMP shell contrast, zero global `K` in RAM):**
@@ -41,7 +41,7 @@ After SIMP finishes, HEPHAESTUS strips out every `1e-9` void voxel and sends the
 **Read this honestly:**
 - Standard scalar AMG choked at `9.17s` per solve on 12k voxels under `1e-9` void contrast. Moving to `BSR(3x3)` + rigid-body modes dropped `12k` SIMP to `156.65s`, and porting the hot loops to matrix-free C99/OpenMP geometric multigrid (`MGCG`) cut it down to `58.73s`.
 - On `l_bracket_stress.toml` (sharp 90 deg corner), `objective = "min_stress"` (`MMA` + deterministic 1D dual bisection + 8-GP P-norm adjoint) cuts solid-only CalculiX peak von Mises from `131.14 MPa` (`OC`) down to **`110.74 MPa` (`-15.6%`)** at the same `35%` mass.
-- On `mac_leg_link.toml`, `min_mass` + closed-loop solid-only FEA reinforcement (`reinforce.py`) strips void glue, solves the pure-solid skeleton, diffuses outer-fiber bending stress inward, and adds `+154` targeted symmetric voxels across 15 rounds: dropping solid CalculiX stress from `119.11 MPa` down to **`62.51 MPa` (`SF 4.42x` vs `4.0x` target)** at `53.6%` mass.
+- On `mac_leg_link.toml`, `min_mass` + closed-loop solid-only FEA reinforcement (`reinforce.py`) strips void glue, solves the pure-solid skeleton, diffuses outer-fiber bending stress inward, and adds `+154` targeted symmetric voxels across 15 rounds: dropping solid CalculiX stress from `119.11 MPa` down to **`62.51 MPa` (`SF 4.42x` vs `4.0x` target, `0.00%` greyness, `0.00%` ccx disp gap)** at `53.9%` mass.
 - `bracket_multiload` scores `0.94x` stiffness/gram against its full-with-hole baseline because punching a 24 mm keep-out bore right through the middle AND loading it in two opposing directions leaves very little slack at 35% mass.
 - Still linear elastic single-material atm, no `modules/thermal` or `modules/fluids` yet.
 

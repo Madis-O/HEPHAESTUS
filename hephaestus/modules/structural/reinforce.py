@@ -394,7 +394,7 @@ def reinforce_solid_hotspots(
                 score = _score_void_neighbors(grid, excess, solid, passive_void, symmetry, am_axis)
                 # if an outer-fiber skin peak sits >= 1 voxel away from any void, diffuse inward through solid
                 hot_field = excess
-                for _hop in range(4):
+                for _hop in range(8):
                     if float(np.max(score)) > 0.0:
                         break
                     hot_field = _diffuse_through_solid(grid, hot_field, solid)
@@ -530,9 +530,12 @@ def reinforce_solid_hotspots(
             if allowable is not None and peak_vm <= allowable * 0.985:
                 target_met = True
 
-    rho_out = rho_phys.copy()
-    rho_out[added_mask] = 1.0
-    rho_out[removed_mask] = 0.0
+    if mode == "add":
+        rho_out = np.where(solid, 1.0, 0.0)
+    else:
+        rho_out = rho_phys.copy()
+        rho_out[added_mask] = 1.0
+        rho_out[removed_mask] = 0.0
 
     final_global_vm = float(np.max(vm_elem[solid]))
     final_sf = yield_mpa / final_global_vm if final_global_vm > 0.0 else float("inf")

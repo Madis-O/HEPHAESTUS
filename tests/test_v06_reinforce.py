@@ -72,9 +72,14 @@ class V06ReinforceTests(unittest.TestCase):
         ds = spec.design_space
         grid = VoxelGrid(ds.nx, ds.ny, ds.nz, ds.voxel_mm)
 
+        diag = (
+            f"rounds={res.reinforce_rounds}, added={res.reinforce_voxels_added}, "
+            f"vf={res.volume_fraction:.4f}, pre_vm={res.pre_reinforce_vm_mpa}, "
+            f"max_solid_vm={res.max_solid_vm_mpa:.2f}, mnd={res.greyness_mnd_pct:.2f}%"
+        )
         self.assertGreaterEqual(res.reinforce_rounds, 0)
-        self.assertGreaterEqual(res.safety_factor, 4.0)
-        self.assertLess(res.volume_fraction, 0.68)
+        self.assertGreaterEqual(res.safety_factor, 4.0, msg=diag)
+        self.assertLess(res.volume_fraction, 0.68, msg=diag)
         self.assertLessEqual(res.greyness_mnd_pct, 5.0)
 
         vol = np.reshape(res.rho_phys, (ds.nx, ds.ny, ds.nz), order="F")
