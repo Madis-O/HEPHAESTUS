@@ -14,6 +14,8 @@ VALID_AXES = frozenset({"x", "y", "z"})
 VALID_BUILD_DIRS = frozenset({"+x", "-x", "+y", "-y", "+z", "-z"})
 VALID_OPTIMIZERS = frozenset({"auto", "oc", "mma"})
 VALID_OBJECTIVES = frozenset({"min_compliance", "min_mass", "min_stress"})
+VALID_PHYSICS = frozenset({"structural", "thermal"})
+VALID_HEAT_KINDS = frozenset({"surface", "volumetric"})
 
 
 class SpecError(ValueError):
@@ -29,6 +31,7 @@ class DesignSpace:
     nx: int
     ny: int
     nz: int
+    stl_envelope: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -37,6 +40,7 @@ class Material:
     E_mpa: float
     nu: float
     yield_mpa: float
+    k_w_per_m_k: float | None = None
 
 
 @dataclass(frozen=True)
@@ -44,6 +48,7 @@ class Boundary:
     fixed_face: str
     box_min_mm: tuple[float, float, float] | None = None
     box_max_mm: tuple[float, float, float] | None = None
+    sink_temp_c: float = 25.0
 
 
 @dataclass(frozen=True)
@@ -58,15 +63,27 @@ class LoadCase:
 
 
 @dataclass(frozen=True)
+class HeatLoad:
+    name: str
+    kind: str  # "surface" | "volumetric"
+    power_w: float
+    face: str | None = None
+    region: str = "full_face"
+    box_min_mm: tuple[float, float, float] | None = None
+    box_max_mm: tuple[float, float, float] | None = None
+
+
+@dataclass(frozen=True)
 class RegionPrimitive:
     name: str
-    shape: str  # "box" | "cylinder"
+    shape: str  # "box" | "cylinder" | "stl"
     min_mm: tuple[float, float, float] = (0.0, 0.0, 0.0)
     max_mm: tuple[float, float, float] = (0.0, 0.0, 0.0)
     center_mm: tuple[float, float, float] = (0.0, 0.0, 0.0)
     axis: str = "z"
     radius_mm: float = 0.0
     length_mm: float = 0.0
+    stl_path: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -87,6 +104,7 @@ class OptimizeConfig:
     stress_p_norm: float = 8.0
     stress_q_relax: float = 0.5
     reinforce_max_rounds: int = 0
+    k_min_ratio: float = 1e-4
 
     @property
     def allowable_stress_mpa(self) -> float | None:
@@ -97,6 +115,7 @@ class OptimizeConfig:
 class ExportConfig:
     stl_path: Path
     max_volume_drift_pct: float
+    smooth_iters: int = 0
 
 
 @dataclass(frozen=True)
@@ -109,6 +128,8 @@ class Spec:
     optimize: OptimizeConfig
     export: ExportConfig
     source_path: Path
+    physics: str = "structural"
+    heat_loads: tuple[HeatLoad, ...] = ()
     keep_in: tuple[RegionPrimitive, ...] = ()
     keep_out: tuple[RegionPrimitive, ...] = ()
 
@@ -127,7 +148,20 @@ def _vec3(val: object, label: str) -> tuple[float, float, float]:
     return (out[0], out[1], out[2])
 
 
-def _parse_regions(raw: dict, key: str) -> tuple[RegionPrimitive, ...]:
+def _resolve_spec_path(raw_path: object, spec_dir: Path, label: str) -> Path:
+    s = str(raw_path or "").strip()
+    if not s:
+        raise SpecError(f"{label} must be a non-empty STL path")
+    cand = Path(s)
+    if not cand.is_absolute():
+        rel = spec_dir / cand
+        cand = rel if rel.is_file() else cand
+    if not cand.is_file():
+        raise SpecError(f"{label} STL file not found: {cand}")
+    return cand
+
+
+def _parse_regions(raw: dict, key: str, spec_dir: Path) -> tuple[RegionPrimitive, ...]:
     items = raw.get(key)
     if items is None:
         return ()
@@ -163,8 +197,11 @@ def _parse_regions(raw: dict, key: str) -> tuple[RegionPrimitive, ...]:
                     length_mm=length,
                 )
             )
+        elif shape == "stl":
+            stl_p = _resolve_spec_path(item.get("stl_path"), spec_dir, f"{key}[{i}].stl_path")
+            out.append(RegionPrimitive(name=rname, shape="stl", stl_path=stl_p))
         else:
-            raise SpecError(f"{key}[{i}].shape must be 'box' or 'cylinder', got {shape!r}")
+            raise SpecError(f"{key}[{i}].shape must be 'box', 'cylinder', or 'stl', got {shape!r}")
     return tuple(out)
 
 
@@ -209,6 +246,9 @@ def load_spec(path: str | Path) -> Spec:
     name = str(meta.get("name", "")).strip()
     if not name:
         raise SpecError("meta.name must be a non-empty string")
+    physics = str(meta.get("physics", "structural")).strip()
+    if physics not in VALID_PHYSICS:
+        raise SpecError(f"meta.physics must be one of {sorted(VALID_PHYSICS)}, got {physics!r}")
 
     ds_raw = _require_section(raw, "design_space")
     length_mm = _pos_float(ds_raw.get("length_mm"), "design_space.length_mm")
@@ -218,6 +258,9 @@ def load_spec(path: str | Path) -> Spec:
     nx = _divides_cleanly(length_mm, voxel_mm, "length_mm")
     ny = _divides_cleanly(height_mm, voxel_mm, "height_mm")
     nz = _divides_cleanly(width_mm, voxel_mm, "width_mm")
+    stl_env: Path | None = None
+    if "stl_envelope" in ds_raw and str(ds_raw["stl_envelope"]).strip():
+        stl_env = _resolve_spec_path(ds_raw["stl_envelope"], p.parent, "design_space.stl_envelope")
     design_space = DesignSpace(
         length_mm=length_mm,
         height_mm=height_mm,
@@ -226,21 +269,34 @@ def load_spec(path: str | Path) -> Spec:
         nx=nx,
         ny=ny,
         nz=nz,
+        stl_envelope=stl_env,
     )
 
     mat_raw = _require_section(raw, "material")
     mat_name = str(mat_raw.get("name", "")).strip()
     if not mat_name:
         raise SpecError("material.name must be a non-empty string")
-    E_mpa = _pos_float(mat_raw.get("E_mpa"), "material.E_mpa")
-    nu_raw = mat_raw.get("nu")
-    if isinstance(nu_raw, bool) or not isinstance(nu_raw, (int, float)):
-        raise SpecError(f"material.nu must be a number, got {nu_raw!r}")
-    nu = float(nu_raw)
-    if not math.isfinite(nu) or nu < 0.0 or nu >= 0.5:
-        raise SpecError(f"material.nu must be in [0.0, 0.5), got {nu!r}")
-    yield_mpa = _pos_float(mat_raw.get("yield_mpa"), "material.yield_mpa")
-    material = Material(name=mat_name, E_mpa=E_mpa, nu=nu, yield_mpa=yield_mpa)
+    k_cond: float | None = None
+    if "k_w_per_m_k" in mat_raw or physics == "thermal":
+        k_cond = _pos_float(mat_raw.get("k_w_per_m_k"), "material.k_w_per_m_k")
+    if physics == "structural" or "E_mpa" in mat_raw:
+        E_mpa = _pos_float(mat_raw.get("E_mpa"), "material.E_mpa")
+    else:
+        E_mpa = 0.0
+    if physics == "structural" or "nu" in mat_raw:
+        nu_raw = mat_raw.get("nu")
+        if isinstance(nu_raw, bool) or not isinstance(nu_raw, (int, float)):
+            raise SpecError(f"material.nu must be a number, got {nu_raw!r}")
+        nu = float(nu_raw)
+        if not math.isfinite(nu) or nu < 0.0 or nu >= 0.5:
+            raise SpecError(f"material.nu must be in [0.0, 0.5), got {nu!r}")
+    else:
+        nu = 0.3
+    if physics == "structural" or "yield_mpa" in mat_raw:
+        yield_mpa = _pos_float(mat_raw.get("yield_mpa"), "material.yield_mpa")
+    else:
+        yield_mpa = 0.0
+    material = Material(name=mat_name, E_mpa=E_mpa, nu=nu, yield_mpa=yield_mpa, k_w_per_m_k=k_cond)
 
     bnd_raw = _require_section(raw, "boundary")
     fixed_face = str(bnd_raw.get("fixed_face", "")).strip()
@@ -256,54 +312,121 @@ def load_spec(path: str | Path) -> Spec:
         for a, lo, hi in zip(("x", "y", "z"), bnd_bmin, bnd_bmax):
             if lo > hi:
                 raise SpecError(f"boundary.box_min_mm.{a} ({lo}) must be <= box_max_mm.{a} ({hi})")
-    boundary = Boundary(fixed_face=fixed_face, box_min_mm=bnd_bmin, box_max_mm=bnd_bmax)
+    sink_temp_raw = bnd_raw.get("sink_temp_c", 25.0)
+    if isinstance(sink_temp_raw, bool) or not isinstance(sink_temp_raw, (int, float)):
+        raise SpecError(f"boundary.sink_temp_c must be a number, got {sink_temp_raw!r}")
+    sink_temp_c = float(sink_temp_raw)
+    if not math.isfinite(sink_temp_c):
+        raise SpecError(f"boundary.sink_temp_c must be finite, got {sink_temp_raw!r}")
+    boundary = Boundary(
+        fixed_face=fixed_face, box_min_mm=bnd_bmin, box_max_mm=bnd_bmax, sink_temp_c=sink_temp_c
+    )
 
-    loads_raw = raw.get("loads")
-    if not isinstance(loads_raw, list) or not loads_raw:
-        raise SpecError("spec must define at least one [[loads]] entry")
     loads: list[LoadCase] = []
-    for i, item in enumerate(loads_raw):
-        if not isinstance(item, dict):
-            raise SpecError(f"loads[{i}] must be a table")
-        lname = str(item.get("name", f"load_{i}")).strip() or f"load_{i}"
-        face = str(item.get("face", "")).strip()
-        if face not in VALID_FACES:
-            raise SpecError(f"loads[{i}].face must be one of {sorted(VALID_FACES)}, got {face!r}")
-        if face == fixed_face:
-            raise SpecError(f"loads[{i}].face ({face}) is the clamped face — force would vanish into the wall")
-        region = str(item.get("region", "full_face")).strip()
-        if region not in VALID_LOAD_REGIONS:
-            raise SpecError(
-                f"loads[{i}].region must be one of {sorted(VALID_LOAD_REGIONS)}, got {region!r}"
+    loads_raw = raw.get("loads")
+    if physics == "structural":
+        if not isinstance(loads_raw, list) or not loads_raw:
+            raise SpecError("spec must define at least one [[loads]] entry")
+    if isinstance(loads_raw, list):
+        for i, item in enumerate(loads_raw):
+            if not isinstance(item, dict):
+                raise SpecError(f"loads[{i}] must be a table")
+            lname = str(item.get("name", f"load_{i}")).strip() or f"load_{i}"
+            face = str(item.get("face", "")).strip()
+            if face not in VALID_FACES:
+                raise SpecError(f"loads[{i}].face must be one of {sorted(VALID_FACES)}, got {face!r}")
+            if face == fixed_face:
+                raise SpecError(
+                    f"loads[{i}].face ({face}) is the clamped face — force would vanish into the wall"
+                )
+            region = str(item.get("region", "full_face")).strip()
+            if region not in VALID_LOAD_REGIONS:
+                raise SpecError(
+                    f"loads[{i}].region must be one of {sorted(VALID_LOAD_REGIONS)}, got {region!r}"
+                )
+            fvec = item.get("force_n")
+            if not isinstance(fvec, list) or len(fvec) != 3:
+                raise SpecError(f"loads[{i}].force_n must be a 3-element [fx, fy, fz] list")
+            fx, fy, fz = (float(x) for x in fvec)
+            if not all(math.isfinite(x) for x in (fx, fy, fz)):
+                raise SpecError(f"loads[{i}].force_n contains non-finite values: {fvec!r}")
+            if (fx * fx + fy * fy + fz * fz) == 0.0:
+                raise SpecError(f"loads[{i}].force_n cannot be [0, 0, 0]")
+            weight = _pos_float(item.get("weight", 1.0), f"loads[{i}].weight")
+            lc_bmin = _vec3(item["box_min_mm"], f"loads[{i}].box_min_mm") if "box_min_mm" in item else None
+            lc_bmax = _vec3(item["box_max_mm"], f"loads[{i}].box_max_mm") if "box_max_mm" in item else None
+            if (lc_bmin is None) != (lc_bmax is None):
+                raise SpecError(f"loads[{i}] must set both box_min_mm and box_max_mm together")
+            if lc_bmin is not None and lc_bmax is not None:
+                for a, lo, hi in zip(("x", "y", "z"), lc_bmin, lc_bmax):
+                    if lo > hi:
+                        raise SpecError(f"loads[{i}].box_min_mm.{a} ({lo}) must be <= box_max_mm.{a} ({hi})")
+            loads.append(
+                LoadCase(
+                    name=lname,
+                    face=face,
+                    region=region,
+                    force_n=(fx, fy, fz),
+                    weight=weight,
+                    box_min_mm=lc_bmin,
+                    box_max_mm=lc_bmax,
+                )
             )
-        fvec = item.get("force_n")
-        if not isinstance(fvec, list) or len(fvec) != 3:
-            raise SpecError(f"loads[{i}].force_n must be a 3-element [fx, fy, fz] list")
-        fx, fy, fz = (float(x) for x in fvec)
-        if not all(math.isfinite(x) for x in (fx, fy, fz)):
-            raise SpecError(f"loads[{i}].force_n contains non-finite values: {fvec!r}")
-        if (fx * fx + fy * fy + fz * fz) == 0.0:
-            raise SpecError(f"loads[{i}].force_n cannot be [0, 0, 0]")
-        weight = _pos_float(item.get("weight", 1.0), f"loads[{i}].weight")
-        lc_bmin = _vec3(item["box_min_mm"], f"loads[{i}].box_min_mm") if "box_min_mm" in item else None
-        lc_bmax = _vec3(item["box_max_mm"], f"loads[{i}].box_max_mm") if "box_max_mm" in item else None
-        if (lc_bmin is None) != (lc_bmax is None):
-            raise SpecError(f"loads[{i}] must set both box_min_mm and box_max_mm together")
-        if lc_bmin is not None and lc_bmax is not None:
-            for a, lo, hi in zip(("x", "y", "z"), lc_bmin, lc_bmax):
-                if lo > hi:
-                    raise SpecError(f"loads[{i}].box_min_mm.{a} ({lo}) must be <= box_max_mm.{a} ({hi})")
-        loads.append(
-            LoadCase(
-                name=lname,
-                face=face,
-                region=region,
-                force_n=(fx, fy, fz),
-                weight=weight,
-                box_min_mm=lc_bmin,
-                box_max_mm=lc_bmax,
+
+    heat_loads: list[HeatLoad] = []
+    hl_raw = raw.get("heat_loads")
+    if physics == "thermal":
+        if not isinstance(hl_raw, list) or not hl_raw:
+            raise SpecError("thermal spec must define at least one [[heat_loads]] entry")
+    if isinstance(hl_raw, list):
+        for i, item in enumerate(hl_raw):
+            if not isinstance(item, dict):
+                raise SpecError(f"heat_loads[{i}] must be a table")
+            hname = str(item.get("name", f"heat_{i}")).strip() or f"heat_{i}"
+            kind = str(item.get("kind", "surface")).strip()
+            if kind not in VALID_HEAT_KINDS:
+                raise SpecError(
+                    f"heat_loads[{i}].kind must be one of {sorted(VALID_HEAT_KINDS)}, got {kind!r}"
+                )
+            power_w = _pos_float(item.get("power_w"), f"heat_loads[{i}].power_w")
+            face: str | None = None
+            region = "full_face"
+            hl_bmin: tuple[float, float, float] | None = None
+            hl_bmax: tuple[float, float, float] | None = None
+            if kind == "surface":
+                face = str(item.get("face", "")).strip()
+                if face not in VALID_FACES:
+                    raise SpecError(f"heat_loads[{i}].face must be one of {sorted(VALID_FACES)}, got {face!r}")
+                if face == fixed_face:
+                    raise SpecError(
+                        f"heat_loads[{i}].face ({face}) is the Dirichlet sink face — heat vanishes straight to sink"
+                    )
+                region = str(item.get("region", "full_face")).strip()
+                if region not in VALID_LOAD_REGIONS:
+                    raise SpecError(
+                        f"heat_loads[{i}].region must be one of {sorted(VALID_LOAD_REGIONS)}, got {region!r}"
+                    )
+                hl_bmin = _vec3(item["box_min_mm"], f"heat_loads[{i}].box_min_mm") if "box_min_mm" in item else None
+                hl_bmax = _vec3(item["box_max_mm"], f"heat_loads[{i}].box_max_mm") if "box_max_mm" in item else None
+                if (hl_bmin is None) != (hl_bmax is None):
+                    raise SpecError(f"heat_loads[{i}] must set both box_min_mm and box_max_mm together")
+                if hl_bmin is not None and hl_bmax is not None:
+                    for a, lo, hi in zip(("x", "y", "z"), hl_bmin, hl_bmax):
+                        if lo > hi:
+                            raise SpecError(
+                                f"heat_loads[{i}].box_min_mm.{a} ({lo}) must be <= box_max_mm.{a} ({hi})"
+                            )
+            heat_loads.append(
+                HeatLoad(
+                    name=hname,
+                    kind=kind,
+                    power_w=power_w,
+                    face=face,
+                    region=region,
+                    box_min_mm=hl_bmin,
+                    box_max_mm=hl_bmax,
+                )
             )
-        )
 
     opt_raw = _require_section(raw, "optimize")
     objective = str(opt_raw.get("objective", "min_compliance")).strip()
@@ -404,6 +527,9 @@ def load_spec(path: str | Path) -> Spec:
     q_relax = _pos_float(opt_raw.get("stress_q_relax", 0.5), "optimize.stress_q_relax")
     if q_relax > 1.0:
         raise SpecError(f"optimize.stress_q_relax must be <= 1.0, got {q_relax}")
+    k_min_ratio = _pos_float(opt_raw.get("k_min_ratio", 1e-4), "optimize.k_min_ratio")
+    if k_min_ratio >= 0.1:
+        raise SpecError(f"optimize.k_min_ratio must be < 0.1, got {k_min_ratio}")
 
     optimize = OptimizeConfig(
         volume_fraction=vf,
@@ -422,6 +548,7 @@ def load_spec(path: str | Path) -> Spec:
         stress_p_norm=p_norm,
         stress_q_relax=q_relax,
         reinforce_max_rounds=reinforce_rounds,
+        k_min_ratio=k_min_ratio,
     )
 
     exp_raw = _require_section(raw, "export")
@@ -431,10 +558,13 @@ def load_spec(path: str | Path) -> Spec:
     max_drift = _pos_float(
         exp_raw.get("max_volume_drift_pct", 2.0), "export.max_volume_drift_pct"
     )
-    export = ExportConfig(stl_path=Path(stl_str), max_volume_drift_pct=max_drift)
+    smooth_iters = exp_raw.get("smooth_iters", 0)
+    if isinstance(smooth_iters, bool) or not isinstance(smooth_iters, int) or smooth_iters < 0:
+        raise SpecError(f"export.smooth_iters must be int >= 0, got {smooth_iters!r}")
+    export = ExportConfig(stl_path=Path(stl_str), max_volume_drift_pct=max_drift, smooth_iters=smooth_iters)
 
-    keep_in = _parse_regions(raw, "keep_in")
-    keep_out = _parse_regions(raw, "keep_out")
+    keep_in = _parse_regions(raw, "keep_in", p.parent)
+    keep_out = _parse_regions(raw, "keep_out", p.parent)
 
     return Spec(
         name=name,
@@ -445,6 +575,8 @@ def load_spec(path: str | Path) -> Spec:
         optimize=optimize,
         export=export,
         source_path=p,
+        physics=physics,
+        heat_loads=tuple(heat_loads),
         keep_in=keep_in,
         keep_out=keep_out,
     )

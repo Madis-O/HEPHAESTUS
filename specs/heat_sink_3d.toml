@@ -1,0 +1,48 @@
+# heat-sink-3d — copper AM-printable 3D heat sink branching from a 100 W top spreader down to a cold base pad.
+# X+Z double symmetry + 45-deg self-supporting +y build (LPBF Cu110, 0 support material inside cooling channels).
+
+[meta]
+name = "heat-sink-3d"
+physics = "thermal"
+
+[design_space]
+length_mm = 64.0
+height_mm = 24.0
+width_mm = 24.0
+voxel_mm = 4.0
+
+[material]
+name = "Cu110"
+k_w_per_m_k = 398.0
+
+[boundary]
+fixed_face = "y_min"
+box_min_mm = [20.0, 0.0, 4.0]
+box_max_mm = [44.0, 0.0, 20.0]
+sink_temp_c = 25.0
+
+[[heat_loads]]
+name = "cpu_die_flux"
+kind = "surface"
+face = "y_max"
+region = "full_face"
+box_min_mm = [12.0, 24.0, 4.0]
+box_max_mm = [52.0, 24.0, 20.0]
+power_w = 100.0
+
+[optimize]
+volume_fraction = 0.35
+min_thickness_mm = 8.0
+k_min_ratio = 1e-4
+penalty_schedule = [1.0, 2.0, 3.0]
+beta_schedule = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0]
+max_iters_per_stage = 30
+move_limit = 0.2
+tol = 0.01
+symmetry = ["x", "z"]
+am_overhang_axis = "+y"
+
+[export]
+stl_path = "out/heat_sink_3d.stl"
+max_volume_drift_pct = 2.0
+smooth_iters = 8
