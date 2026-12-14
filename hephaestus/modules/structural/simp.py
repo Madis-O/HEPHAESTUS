@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
+import sys
 import time
 
 import numpy as np
@@ -79,6 +81,7 @@ def _project_field(
     eta: float,
     passive_void: np.ndarray,
     am_overhang_axis: str | None = None,
+    passive_solid: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, OverhangCache | None]:
     rho_tilde = dens_filter.apply(rho)
     rho_proj, dproj = heaviside_project(rho_tilde, beta, eta)
@@ -89,6 +92,9 @@ def _project_field(
         rho_phys = rho_proj
     if np.any(passive_void):
         rho_phys[passive_void] = 0.0
+    # force keep_in/bc solids AFTER the filter too, or a wide filter blurs a thin ring next to a hole down to grey
+    if passive_solid is not None and np.any(passive_solid):
+        rho_phys[passive_solid] = 1.0
     return rho_phys, dproj, oh_cache
 
 
@@ -100,10 +106,13 @@ def _pullback_sensitivity(
     df_dxi: np.ndarray,
     passive_void: np.ndarray,
     symmetry: tuple[str, ...],
+    passive_solid: np.ndarray | None = None,
 ) -> np.ndarray:
     vec = df_dxi.copy()
     if np.any(passive_void):
         vec[passive_void] = 0.0
+    if passive_solid is not None:
+        vec[passive_solid] = 0.0  # pinned at 1 after projection, so no sensitivity through them
     if oh_cache is not None:
         vec = am_overhang_adjoint(vec, oh_cache)
     return _symmetrize(dens_filter.chain_rule(dproj, vec), grid, symmetry)
@@ -144,7 +153,7 @@ class OCOptimizer:
             cand[passive_solid] = 1.0
             cand[passive_void] = 0.0
             phys, _, _ = _project_field(
-                dens_filter, grid, cand, beta, eta, passive_void, am_overhang_axis
+                dens_filter, grid, cand, beta, eta, passive_void, am_overhang_axis, passive_solid=passive_solid
             )
             if float(np.mean(phys)) <= vol_frac:
                 break
@@ -160,7 +169,7 @@ class OCOptimizer:
             cand[passive_solid] = 1.0
             cand[passive_void] = 0.0
             phys, _, _ = _project_field(
-                dens_filter, grid, cand, beta, eta, passive_void, am_overhang_axis
+                dens_filter, grid, cand, beta, eta, passive_void, am_overhang_axis, passive_solid=passive_solid
             )
             if float(np.mean(phys)) > vol_frac:
                 lam_lo = lam_mid
@@ -183,9 +192,7 @@ def _build_passive_masks(
 
     load_nodes: set[int] = set()
     for lc in spec.loads:
-        nodes, _ = grid.region_nodes_and_weights(
-            lc.face, lc.region, lc.box_min_mm, lc.box_max_mm
-        )
+        nodes, _ = grid.load_nodes(lc)
         load_nodes.update(int(n) for n in nodes)
     load_elems = np.flatnonzero(np.isin(grid.elem_nodes, list(load_nodes)).any(axis=1))
 
@@ -201,6 +208,10 @@ def _build_passive_masks(
     for prim in spec.keep_out:
         passive_void |= grid.region_elements(prim)
 
+    # a bore load's 1-ring reaches into the hole itself, those stay void (only bores, face loads still scream)
+    if any(lc.region == "bore" for lc in spec.loads):
+        passive_solid &= ~(passive_void & np.isin(np.arange(grid.n_elem), load_elems))
+        load_elems = load_elems[~passive_void[load_elems]]  # or the island check calls the hole "detached"
     overlap = passive_solid & passive_void
     if np.any(overlap):
         raise OptimizationError(
@@ -302,6 +313,11 @@ def run_simp(
 
     E_full = np.where(passive_void, E_min, E0)
     full_results = fea.solve_many(E_full, load_vectors, fixed_dofs, solver="auto")
+    if opt_cfg.normalize_loads:
+        # compliance goes with F^2, raw sum lets the 6.5 kN case drown the 550 N one. each case counts by its own start
+        for lc, r in zip(spec.loads, full_results):
+            print(f"[simp] load {lc.name}: c0 {r.compliance:.4e} (solid)", file=sys.stderr, flush=True)
+        load_weights = [w / max(r.compliance, 1e-30) for w, r in zip(load_weights, full_results)]
     initial_compliance = float(sum(w * r.compliance for w, r in zip(load_weights, full_results)))
 
     init_vf = 0.85 if opt_cfg.objective == "min_mass" else opt_cfg.volume_fraction
@@ -355,6 +371,17 @@ def run_simp(
     f0_scale: float | None = None
     s0_scale: float | None = None
 
+    # robust projection (wang/lazarov/sigmund 2011, 1 fe solve version): fe + compliance on the eroded design,
+    # volume on the dilated one, the intermediate (eta 0.5) is the actual part. kills strings thinner than ~R
+    robust = opt_cfg.robust_eta is not None
+    if robust and not (use_mma and opt_cfg.objective == "min_compliance"):
+        raise OptimizationError("robust_eta only works with optimizer = mma + objective = min_compliance for now")
+    if robust and opt_cfg.am_overhang_axis is not None:
+        raise OptimizationError("robust_eta + am overhang filter isn't wired up, pick one")
+    eta_e, eta_i, eta_d = opt_cfg.robust_eta if robust else (eta, eta, eta)
+    vd_star = opt_cfg.volume_fraction  # dilated volume target, nudged so the intermediate lands on volume_fraction
+    last_beta = stages[-1][1]
+
     for p, beta in stages:
         eff_move = min(opt_cfg.move_limit, 0.2 / max(1.0, float(np.sqrt(beta / 4.0))))
         if use_mma and (beta >= 8.0 or opt_cfg.objective == "min_stress"):
@@ -362,6 +389,11 @@ def run_simp(
         if opt_cfg.objective == "min_mass":
             eff_move = min(eff_move, 0.06 if beta >= 16.0 else 0.10)
         damping = 0.5 if beta < 8.0 else 0.35
+        if use_mma and opt_cfg.objective == "min_compliance":
+            # projection makes the step blow up ~beta/2 near 0.5, so shrink the box and tighten asymptotes as beta grows
+            eff_move = min(opt_cfg.move_limit, 0.2 if beta <= 1.0 else 0.1 if beta <= 4.0 else 0.05)
+            tight = beta >= 8.0
+            mma.asyinit, mma.asyincr, mma.asydecr = (0.2, 1.05, 0.65) if tight else (0.5, 1.2, 0.7)
         precond_cache.reset()
         if mma is not None:
             mma.reset_history()
@@ -370,11 +402,23 @@ def run_simp(
 
         for stage_it in range(1, opt_cfg.max_iters_per_stage + 1):
             total_iters += 1
+            t_it = time.perf_counter()
             rho_phys, dproj, oh_cache = _project_field(
-                dens_filter, grid, rho, beta, eta, passive_void, opt_cfg.am_overhang_axis
+                dens_filter, grid, rho, beta, eta_i, passive_void, opt_cfg.am_overhang_axis, passive_solid=passive_solid
             )
+            rho_fe, dproj_fe, rho_vol, dproj_vol = rho_phys, dproj, rho_phys, dproj
+            if robust:
+                rho_fe, dproj_fe, _ = _project_field(
+                    dens_filter, grid, rho, beta, eta_e, passive_void, None, passive_solid=passive_solid
+                )
+                rho_vol, dproj_vol, _ = _project_field(
+                    dens_filter, grid, rho, beta, eta_d, passive_void, None, passive_solid=passive_solid
+                )
+                # every 20 its re-aim the dilated target, frozen in the last stage so mma can finish clean
+                if total_iters % 20 == 0 and beta < last_beta:
+                    vd_star = min(1.0, opt_cfg.volume_fraction * float(np.mean(rho_vol)) / max(float(np.mean(rho_phys)), 1e-12))
 
-            E_elem = E_min + (rho_phys**p) * (E0 - E_min)
+            E_elem = E_min + (rho_fe**p) * (E0 - E_min)
             if last_change >= 0.04:
                 precond_cache.reset()
 
@@ -394,12 +438,12 @@ def run_simp(
             for w, r in zip(load_weights, results):
                 weighted_ce += w * r.elem_ce
 
-            dc_dxi = -p * (rho_phys ** (p - 1.0)) * (E0 - E_min) * weighted_ce
+            dc_dxi = -p * (rho_fe ** (p - 1.0)) * (E0 - E_min) * weighted_ce
             dc_drho = _pullback_sensitivity(
-                dens_filter, grid, dproj, oh_cache, dc_dxi, passive_void, opt_cfg.symmetry
+                dens_filter, grid, dproj_fe, oh_cache, dc_dxi, passive_void, opt_cfg.symmetry, passive_solid=passive_solid
             )
             dv_drho = _pullback_sensitivity(
-                dens_filter, grid, dproj, oh_cache, dv_drho_phys, passive_void, opt_cfg.symmetry
+                dens_filter, grid, dproj_vol, oh_cache, dv_drho_phys, passive_void, opt_cfg.symmetry, passive_solid=passive_solid
             )
 
             if use_mma and mma is not None:
@@ -433,7 +477,7 @@ def run_simp(
                             oh_cache,
                             se.dsigma_drho_phys,
                             passive_void,
-                            opt_cfg.symmetry,
+                            opt_cfg.symmetry, passive_solid=passive_solid
                         )
                         s_tot += w * se.sigma_pnorm
                         ds_tot += w * ds_drho
@@ -449,8 +493,8 @@ def run_simp(
                     if opt_cfg.objective == "min_compliance":
                         df0 = dc_drho / f0_scale
                         obj_val = c / f0_scale
-                        con_vals.append(float(np.mean(rho_phys)) / opt_cfg.volume_fraction - 1.0)
-                        con_grads.append(dv_drho / opt_cfg.volume_fraction)
+                        con_vals.append(float(np.mean(rho_vol)) / vd_star - 1.0)
+                        con_grads.append(dv_drho / vd_star)
                     else:
                         # tiny normalized compliance term keeps load-path gradients alive while stress is slack
                         w_comp = 0.05
@@ -487,7 +531,7 @@ def run_simp(
                                 oh_cache,
                                 se.dsigma_drho_phys,
                                 passive_void,
-                                opt_cfg.symmetry,
+                                opt_cfg.symmetry, passive_solid=passive_solid
                             )
                             con_vals.append((c_norm[k] * se.sigma_pnorm) / allowable - 1.0)
                             con_grads.append((c_norm[k] / allowable) * ds_drho)
@@ -528,16 +572,39 @@ def run_simp(
             cur_metric = obj_val if use_mma else c
             rel_c_change = abs(cur_metric - c_prev) / max(abs(cur_metric), 1e-30) if c_prev is not None else 1.0
             c_prev = cur_metric
-            if (stage_it >= 6 and last_change < opt_cfg.tol) or (
-                stage_it >= 10 and rel_c_change < 2e-4 and last_change < 0.04
-            ):
+            # stderr, not stdout: mcp talks over stdout and --json prints there
+            print(
+                f"[simp] it {total_iters:4d}  p {p:g} beta {beta:g}  c {c:.4e}  change {last_change:.3f}  "
+                f"vol {float(np.mean(rho_phys)):.3f}  {results[0].solver_used}  {time.perf_counter() - t_it:.1f}s",
+                file=sys.stderr,
+                flush=True,
+            )
+            # from beta 8 on the step is tiny anyway (move 0.05, H' ~0 in the bulk), so "barely moving" lies.
+            # make it sit 15 its and drop the 0.04 shortcut there, it kicked us out while the skin was still creeping
+            sharp = beta >= 8.0
+            if stage_it >= (15 if sharp else 6) and last_change < opt_cfg.tol:
+                print(f"[simp] stage p {p:g} beta {beta:g} done: change < tol after {stage_it} its", file=sys.stderr, flush=True)
+                break
+            if not sharp and stage_it >= 10 and rel_c_change < 2e-4 and last_change < 0.04:
+                print(f"[simp] stage p {p:g} beta {beta:g} done: objective flat after {stage_it} its", file=sys.stderr, flush=True)
                 break
 
+    if fea.mgcg_fallbacks:
+        print(
+            f"[simp] mgcg fell back to amg {fea.mgcg_fallbacks}x over {total_iters} iterations",
+            file=sys.stderr,
+            flush=True,
+        )
     p_end = float(opt_cfg.penalty_schedule[-1])
     beta_end = float(opt_cfg.beta_schedule[-1])
     rho_phys, _, _ = _project_field(
-        dens_filter, grid, rho, beta_end, eta, passive_void, opt_cfg.am_overhang_axis
+        dens_filter, grid, rho, beta_end, eta_i, passive_void, opt_cfg.am_overhang_axis, passive_solid=passive_solid
     )
+    # dump the design before any check can kill it, lost 2 hours of finished thigh to a late abort once
+    rho_path = Path(spec.export.stl_path).with_name(Path(spec.export.stl_path).stem + "_rho.npy")
+    rho_path.parent.mkdir(parents=True, exist_ok=True)
+    np.save(rho_path, rho_phys)
+    print(f"[simp] design saved -> {rho_path}", file=sys.stderr, flush=True)
     rho_phys, n_comp, pruned_dust = _check_connectivity_and_prune(
         rho_phys, grid, clamp_elems, load_elems
     )
@@ -609,9 +676,7 @@ def run_simp(
     int_solid_mask = solid_mask & stress_mask
 
     for (lc, _), res in zip(load_pairs, final_results):
-        tip_nodes, _ = grid.region_nodes_and_weights(
-            lc.face, lc.region, lc.box_min_mm, lc.box_max_mm
-        )
+        tip_nodes, _ = grid.load_nodes(lc)
         axis = int(np.argmax(np.abs(lc.force_n)))
         disp = float(np.mean(res.u[3 * tip_nodes + axis]))
         if abs(disp) >= worst_disp_abs:
