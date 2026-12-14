@@ -23,6 +23,22 @@ from hephaestus.modules.structural.verify import (
     PostVerifyReport,
     verify_optimized_with_calculix,
 )
+from hephaestus.modules.thermal.fea import ThermalSolverError
+from hephaestus.modules.thermal.gate import (
+    ThermalGateReport,
+    ThermalValidationGateError,
+    run_thermal_validation_gate,
+)
+from hephaestus.modules.thermal.simp import (
+    ThermalOptimizationError,
+    ThermalSimpResult,
+    run_thermal_simp,
+)
+from hephaestus.modules.thermal.verify import (
+    ThermalVerifyError,
+    ThermalVerifyReport,
+    verify_thermal_with_calculix,
+)
 
 HELP_EXAMPLES = """examples:
   hephaestus doctor                                 check OS, C99/OpenMP MGCG, and CalculiX
@@ -122,6 +138,71 @@ def _print_verify_card(ver: PostVerifyReport, spec_name: str) -> None:
     )
 
 
+def _print_thermal_gate_card(report: ThermalGateReport, spec_name: str) -> None:
+    print_card(
+        tag="PASS",
+        title=f"thermal gate ({spec_name})",
+        tldr=(
+            f"DC3D8 matches CalculiX within {report.max_temp_err_pct:.4f}% max dT / "
+            f"{report.temp_rel_l2_err_pct:.4f}% L2; 1D Fourier exact"
+        ),
+        fields=[
+            ("heph max", f"{report.heph_max_temp_c:.4f} C ({report.heph_runtime_s:.3f}s)"),
+            ("ccx  max", f"{report.ccx_max_temp_c:.4f} C ({report.ccx_runtime_s:.3f}s)"),
+            ("dT   err", f"{report.max_temp_err_pct:.4f}%  (gate <= 1.0%)"),
+            ("L2   err", f"{report.temp_rel_l2_err_pct:.4f}%  (gate <= 1.0%)"),
+            ("amg  gap", f"{report.amg_parity_err:.2e}  (gate <= 1e-5)"),
+            ("fourier", f"{report.fourier_1d_err_pct:.2e}% 1D exact"),
+        ],
+    )
+
+
+def _print_thermal_simp_card(res: ThermalSimpResult, spec_name: str, material_name: str) -> None:
+    ratio = res.final_compliance / res.initial_compliance
+    oh_str = (
+        f", overhang_45={res.unsupported_overhangs} bad"
+        if res.unsupported_overhangs is not None
+        else ""
+    )
+    print_card(
+        tag="DONE",
+        title=f"thermal simp ({spec_name})",
+        tldr=(
+            f"{res.volume_fraction * 100:.1f}% material kept, T_max={res.final_max_temp_c:.2f} C "
+            f"(R_th={res.thermal_resistance_k_per_w:.3f} K/W), {res.total_iters} iters in {res.runtime_s:.2f}s"
+        ),
+        fields=[
+            ("material", material_name),
+            ("vol frac", f"{res.volume_fraction * 100:.2f}%"),
+            ("greyness", f"{res.greyness_mnd_pct:.2f}%  (gate <= 5.0%)"),
+            ("filter r", f"{res.r_min_mm:.2f} mm"),
+            ("comp c", f"{res.initial_compliance:.2f} -> {res.final_compliance:.2f} W*K ({ratio:.2f}x)"),
+            ("cond/gram", f"{res.conductance_efficiency:.2f}x vs solid block"),
+            ("temp", f"{res.initial_max_temp_c:.2f} C (full) -> {res.final_max_temp_c:.2f} C (sink {res.sink_temp_c:.1f} C)"),
+            ("R_th", f"{res.thermal_resistance_k_per_w:.4f} K/W @ {res.total_power_w:.1f} W"),
+            ("topo", f"components={res.n_components}, pruned_dust={res.pruned_dust_voxels}{oh_str}"),
+            ("iters", f"{res.total_iters} ({res.runtime_s:.2f}s)"),
+        ],
+    )
+
+
+def _print_thermal_verify_card(ver: ThermalVerifyReport, spec_name: str) -> None:
+    print_card(
+        tag="PASS",
+        title=f"solid-only thermal verify ({spec_name})",
+        tldr=(
+            f"CalculiX DC3D8 on {ver.n_solid_elems} pure-solid elems matches SIMP within "
+            f"{ver.delta_t_gap_pct:.2f}% (R_th={ver.thermal_resistance_k_per_w:.4f} K/W)"
+        ),
+        fields=[
+            ("heph max", f"{ver.heph_max_temp_c:.4f} C (with k_min voids)"),
+            ("ccx  max", f"{ver.ccx_max_temp_c:.4f} C (pure solid, {ver.ccx_runtime_s:.2f}s)"),
+            ("dT   gap", f"{ver.delta_t_gap_pct:.2f}%  (gate <= 10.0%)"),
+            ("R_th", f"{ver.thermal_resistance_k_per_w:.4f} K/W"),
+        ],
+    )
+
+
 def _print_stl_card(audit: STLAudit, spec_name: str) -> None:
     print_card(
         tag="DONE",
@@ -212,15 +293,22 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
 
     stress_str = f"{info['allowable_stress_mpa']:.1f} MPa" if info["allowable_stress_mpa"] else "none"
     sym_str = ", ".join(info["symmetry"]) if info["symmetry"] else "none"
+    mat = info["material"]
+    if info["physics"] == "thermal":
+        mat_str = f"{mat['name']} (k={mat['k_w_per_m_k']} W/(m*K))"
+        opt_str = f"oc / thermal_compliance (vf={info['volume_fraction']}, smooth={info['smooth_iters']})"
+    else:
+        mat_str = f"{mat['name']} (E={mat['E_mpa']} MPa, yield={mat['yield_mpa']} MPa)"
+        opt_str = f"{info['optimizer']} / {info['objective']} (vf={info['volume_fraction']}, stress<={stress_str}, smooth={info['smooth_iters']})"
     print_card(
         tag="INFO",
-        title=f"spec inspect ({info['name']})",
+        title=f"spec inspect ({info['name']}, {info['physics']})",
         tldr=f"{info['grid']} ({info['n_elems']} elems, {info['n_dofs']} DOFs) -> {info['auto_solver']} (~{info['est_ram_mb']} MB)",
         fields=[
             ("dims", f"{info['dimensions_mm'][0]} x {info['dimensions_mm'][1]} x {info['dimensions_mm'][2]} mm @ {info['voxel_mm']} mm"),
-            ("material", f"{info['material']['name']} (E={info['material']['E_mpa']} MPa, yield={info['material']['yield_mpa']} MPa)"),
+            ("material", mat_str),
             ("masks", f"passive_solid={info['passive_solid_pct']}%, passive_void={info['passive_void_pct']}%"),
-            ("opt", f"{info['optimizer']} / {info['objective']} (vf={info['volume_fraction']}, stress<={stress_str})"),
+            ("opt", opt_str),
             ("am / sym", f"overhang={info['am_overhang_axis'] or 'off'}, symmetry={sym_str}"),
             ("out stl", info["stl_path"]),
         ],
@@ -230,41 +318,52 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
 
 def _cmd_validate(args: argparse.Namespace) -> int:
     spec = load_spec(args.spec)
-    report = run_validation_gate(spec)
-    if args.json:
-        emit_json({"gate": asdict(report)})
+    if spec.physics == "thermal":
+        report = run_thermal_validation_gate(spec)
+        if args.json:
+            emit_json({"physics": "thermal", "gate": asdict(report)})
+        else:
+            _print_thermal_gate_card(report, spec.name)
     else:
-        _print_gate_card(report, spec.name)
+        report = run_validation_gate(spec)
+        if args.json:
+            emit_json({"physics": "structural", "gate": asdict(report)})
+        else:
+            _print_gate_card(report, spec.name)
     return 0
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
     spec = load_spec(args.spec)
-    gate_report = None
-    if not args.skip_gate:
-        gate_report = run_validation_gate(spec)
-        if not args.json:
-            _print_gate_card(gate_report, spec.name)
-
-    simp_res = run_simp(spec)
     ds = spec.design_space
     grid = VoxelGrid(ds.nx, ds.ny, ds.nz, ds.voxel_mm)
 
-    ver_report = None
-    if not args.skip_verify:
-        ver_report = verify_optimized_with_calculix(spec, grid, simp_res)
+    if spec.physics == "thermal":
+        gate_report = None if args.skip_gate else run_thermal_validation_gate(spec)
+        if gate_report is not None and not args.json:
+            _print_thermal_gate_card(gate_report, spec.name)
+        simp_res = run_thermal_simp(spec)
+        ver_report = None if args.skip_verify else verify_thermal_with_calculix(spec, grid, simp_res)
+    else:
+        gate_report = None if args.skip_gate else run_validation_gate(spec)
+        if gate_report is not None and not args.json:
+            _print_gate_card(gate_report, spec.name)
+        simp_res = run_simp(spec)
+        ver_report = None if args.skip_verify else verify_optimized_with_calculix(spec, grid, simp_res)
 
     stl_audit = export_watertight_stl(
         rho_phys=simp_res.rho_phys,
         grid=grid,
         stl_path=spec.export.stl_path,
         max_volume_drift_pct=spec.export.max_volume_drift_pct,
+        smooth_iters=spec.export.smooth_iters,
     )
 
     if args.json:
         stl_dict = asdict(stl_audit)
         stl_dict["stl_path"] = str(stl_audit.stl_path)
         payload = {
+            "physics": spec.physics,
             "gate": None if gate_report is None else asdict(gate_report),
             "simp": {k: v for k, v in asdict(simp_res).items() if k != "rho_phys"},
             "verify": None if ver_report is None else asdict(ver_report),
@@ -272,9 +371,14 @@ def _cmd_run(args: argparse.Namespace) -> int:
         }
         emit_json(payload)
     else:
-        _print_simp_card(simp_res, spec.name, spec.material.name)
-        if ver_report is not None:
-            _print_verify_card(ver_report, spec.name)
+        if spec.physics == "thermal":
+            _print_thermal_simp_card(simp_res, spec.name, spec.material.name)
+            if ver_report is not None:
+                _print_thermal_verify_card(ver_report, spec.name)
+        else:
+            _print_simp_card(simp_res, spec.name, spec.material.name)
+            if ver_report is not None:
+                _print_verify_card(ver_report, spec.name)
         _print_stl_card(stl_audit, spec.name)
     return 0
 
@@ -371,6 +475,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         ValidationGateError,
         OptimizationError,
         PostVerifyError,
+        ThermalSolverError,
+        ThermalValidationGateError,
+        ThermalOptimizationError,
+        ThermalVerifyError,
         MeshAuditError,
         ValueError,
     ) as exc:

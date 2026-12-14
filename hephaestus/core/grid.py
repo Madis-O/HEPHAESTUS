@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -227,4 +228,15 @@ class VoxelGrid:
             d_axial = np.abs(c[:, ax] - ctr[ax])
             d_rad2 = (c[:, other[0]] - ctr[other[0]]) ** 2 + (c[:, other[1]] - ctr[other[1]]) ** 2
             return (d_axial <= 0.5 * prim.length_mm) & (d_rad2 <= prim.radius_mm**2)
+        if prim.shape == "stl":
+            from hephaestus.core.voxelize import voxelize_stl_to_grid
+
+            assert prim.stl_path is not None
+            return voxelize_stl_to_grid(prim.stl_path, self)
         raise ValueError(f"unknown region shape {prim.shape!r}")
+
+    def envelope_elements(self, stl_path: Path) -> np.ndarray:
+        """return boolean mask (n_elem,) of elements inside an arbitrary CAD STL design envelope."""
+        from hephaestus.core.voxelize import voxelize_stl_to_grid
+
+        return voxelize_stl_to_grid(stl_path, self)

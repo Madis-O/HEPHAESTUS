@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+from scipy import sparse
 from skimage import measure
 
 from hephaestus.core.grid import VoxelGrid
@@ -166,6 +167,109 @@ def extract_watertight_mesh(
     return best_verts, best_faces, best_tau, target_vol
 
 
+def _restore_volume_along_normals(
+    v: np.ndarray,
+    faces: np.ndarray,
+    locked_mask: np.ndarray,
+    target_vol: float,
+) -> np.ndarray:
+    """shift only unlocked smooth surface vertices along outward normals to hit exact voxel volume."""
+    free_mask = ~locked_mask
+    if not np.any(free_mask):
+        return v
+    pts = v.copy()
+    for _ in range(4):
+        cur_vol, areas = _signed_volume_and_areas(pts, faces)
+        err = target_vol - cur_vol
+        if abs(err) / max(target_vol, 1e-12) < 1e-4:
+            break
+        v0 = pts[faces[:, 0]]
+        v1 = pts[faces[:, 1]]
+        v2 = pts[faces[:, 2]]
+        fn = np.cross(v1 - v0, v2 - v0)  # outward area*2 normal
+        vn = np.zeros_like(pts)
+        for k in (0, 1, 2):
+            np.add.at(vn, faces[:, k], fn)
+        vn_len = np.linalg.norm(vn, axis=1, keepdims=True)
+        vn_unit = vn / np.maximum(vn_len, 1e-30)
+
+        # tributary area attached to free vertices
+        vert_area = np.zeros(len(pts), dtype=np.float64)
+        for k in (0, 1, 2):
+            np.add.at(vert_area, faces[:, k], areas / 3.0)
+        free_area = float(np.sum(vert_area[free_mask]))
+        if free_area <= 1e-12:
+            break
+        step = err / free_area
+        pts[free_mask] += step * vn_unit[free_mask]
+    return pts
+
+
+def taubin_smooth_mesh(
+    verts: np.ndarray,
+    faces: np.ndarray,
+    grid: VoxelGrid,
+    iters: int = 8,
+    lam: float = 0.5,
+    mu: float = -0.53,
+    lock_domain_faces: bool = True,
+    target_volume_mm3: float | None = None,
+) -> np.ndarray:
+    """volume-preserving Taubin (lambda/mu) smoothing that keeps clamp & load domain faces flat."""
+    if iters <= 0:
+        return verts.copy()
+
+    n_v = int(len(verts))
+    e_a = np.concatenate((faces[:, 0], faces[:, 1], faces[:, 2]))
+    e_b = np.concatenate((faces[:, 1], faces[:, 2], faces[:, 0]))
+    u_lo = np.minimum(e_a, e_b)
+    u_hi = np.maximum(e_a, e_b)
+    edges = np.unique(np.column_stack((u_lo, u_hi)), axis=0)
+
+    rows = np.concatenate((edges[:, 0], edges[:, 1]))
+    cols = np.concatenate((edges[:, 1], edges[:, 0]))
+    ones = np.ones(len(rows), dtype=np.float64)
+    adj = sparse.coo_matrix((ones, (rows, cols)), shape=(n_v, n_v)).tocsr()
+    deg = np.maximum(np.asarray(adj.sum(axis=1)).ravel(), 1.0)
+    avg_op = sparse.diags(1.0 / deg) @ adj
+
+    v = verts.copy()
+    if lock_domain_faces:
+        tol = 1e-3 * min(grid.dx, grid.dy, grid.dz)
+        x_lo = verts[:, 0] <= tol
+        x_hi = verts[:, 0] >= grid.lx - tol
+        y_lo = verts[:, 1] <= tol
+        y_hi = verts[:, 1] >= grid.ly - tol
+        z_lo = verts[:, 2] <= tol
+        z_hi = verts[:, 2] >= grid.lz - tol
+        locked = x_lo | x_hi | y_lo | y_hi | z_lo | z_hi
+
+        def _lock_planes(pts: np.ndarray) -> None:
+            pts[x_lo, 0] = 0.0
+            pts[x_hi, 0] = grid.lx
+            pts[y_lo, 1] = 0.0
+            pts[y_hi, 1] = grid.ly
+            pts[z_lo, 2] = 0.0
+            pts[z_hi, 2] = grid.lz
+    else:
+        locked = np.zeros(n_v, dtype=bool)
+
+        def _lock_planes(pts: np.ndarray) -> None:
+            _ = pts
+
+    for _ in range(iters):
+        v = v + lam * (avg_op @ v - v)
+        _lock_planes(v)
+        v = v + mu * (avg_op @ v - v)
+        _lock_planes(v)
+
+    if target_volume_mm3 is not None:
+        v = _restore_volume_along_normals(v, faces, locked, float(target_volume_mm3))
+        _lock_planes(v)
+
+    return v
+
+
 def write_binary_stl(path: str | Path, verts: np.ndarray, faces: np.ndarray) -> Path:
     """write a clean binary STL file and return its path."""
     out = Path(path)
@@ -208,9 +312,14 @@ def export_watertight_stl(
     grid: VoxelGrid,
     stl_path: str | Path,
     max_volume_drift_pct: float = 2.0,
+    smooth_iters: int = 0,
 ) -> STLAudit:
-    """extract, strictly audit, and write binary STL — refuses to write bad geometry."""
+    """extract, optionally smooth, strictly audit, and write binary STL — refuses bad geometry."""
     verts, faces, tau, target_vol = extract_watertight_mesh(rho_phys, grid)
+    if smooth_iters > 0:
+        verts = taubin_smooth_mesh(
+            verts, faces, grid, iters=smooth_iters, target_volume_mm3=target_vol
+        )
     out = Path(stl_path)
     audit = audit_mesh_watertight(
         verts=verts,

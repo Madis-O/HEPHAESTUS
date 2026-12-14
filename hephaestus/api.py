@@ -25,16 +25,21 @@ from hephaestus.modules.structural.gate import run_validation_gate
 from hephaestus.modules.structural.mgcg import mgcg_status
 from hephaestus.modules.structural.simp import _build_passive_masks, run_simp
 from hephaestus.modules.structural.verify import verify_optimized_with_calculix
+from hephaestus.modules.thermal.fea import ThermalFEASolver
+from hephaestus.modules.thermal.gate import run_thermal_validation_gate
+from hephaestus.modules.thermal.simp import _build_thermal_masks, run_thermal_simp
+from hephaestus.modules.thermal.verify import verify_thermal_with_calculix
 
-# standard engineering material presets (units: MPa, Poisson ratio dimensionless)
+# standard engineering material presets (units: MPa, Poisson ratio dimensionless, W/(m*K))
 MATERIALS: dict[str, dict[str, Any]] = {
-    "Al6061-T6": {"E_mpa": 68900.0, "nu": 0.33, "yield_mpa": 276.0, "note": "6061-T6 aluminum"},
-    "Al7075-T6": {"E_mpa": 71700.0, "nu": 0.33, "yield_mpa": 503.0, "note": "7075-T6 aerospace aluminum"},
-    "Ti6Al4V": {"E_mpa": 113800.0, "nu": 0.34, "yield_mpa": 880.0, "note": "Grade 5 titanium (DMLS/LPBF)"},
-    "SS316L": {"E_mpa": 193000.0, "nu": 0.30, "yield_mpa": 290.0, "note": "316L stainless steel"},
-    "PLA": {"E_mpa": 3500.0, "nu": 0.36, "yield_mpa": 50.0, "note": "FDM PLA"},
-    "PETG": {"E_mpa": 2100.0, "nu": 0.38, "yield_mpa": 45.0, "note": "FDM PETG"},
-    "CF-Nylon": {"E_mpa": 7500.0, "nu": 0.35, "yield_mpa": 95.0, "note": "carbon-fiber reinforced PA12"},
+    "Al6061-T6": {"E_mpa": 68900.0, "nu": 0.33, "yield_mpa": 276.0, "k_w_per_m_k": 167.0, "note": "6061-T6 aluminum"},
+    "Al7075-T6": {"E_mpa": 71700.0, "nu": 0.33, "yield_mpa": 503.0, "k_w_per_m_k": 130.0, "note": "7075-T6 aerospace aluminum"},
+    "Cu110": {"E_mpa": 117000.0, "nu": 0.34, "yield_mpa": 210.0, "k_w_per_m_k": 398.0, "note": "C11000 copper (LPBF heat sinks)"},
+    "Ti6Al4V": {"E_mpa": 113800.0, "nu": 0.34, "yield_mpa": 880.0, "k_w_per_m_k": 6.7, "note": "Grade 5 titanium (DMLS/LPBF)"},
+    "SS316L": {"E_mpa": 193000.0, "nu": 0.30, "yield_mpa": 290.0, "k_w_per_m_k": 16.3, "note": "316L stainless steel"},
+    "PLA": {"E_mpa": 3500.0, "nu": 0.36, "yield_mpa": 50.0, "k_w_per_m_k": 0.13, "note": "FDM PLA"},
+    "PETG": {"E_mpa": 2100.0, "nu": 0.38, "yield_mpa": 45.0, "k_w_per_m_k": 0.20, "note": "FDM PETG"},
+    "CF-Nylon": {"E_mpa": 7500.0, "nu": 0.35, "yield_mpa": 95.0, "k_w_per_m_k": 0.45, "note": "carbon-fiber reinforced PA12"},
 }
 
 PRESET_DESCRIPTIONS: dict[str, str] = {
@@ -43,6 +48,7 @@ PRESET_DESCRIPTIONS: dict[str, str] = {
     "bracket_multiload": "80x60x20 mm bracket with 2 opposing loads + 24 mm keep-out bore",
     "l_bracket": "80x80x12 mm L-bracket with sharp inner corner + stress-constrained MMA",
     "mac_leg": "160x40x16 mm robot leg link with 2 Z bearing bores + 2 loads + min-mass SF",
+    "heat_sink": "64x24x24 mm 45-deg AM thermal heat sink (DC3D8, Cu110, Taubin-smoothed STL)",
 }
 
 
@@ -89,12 +95,14 @@ def _material_block(material_name: str) -> str:
             f"unknown material {material_name!r}. available: {', '.join(sorted(MATERIALS))}"
         )
     m = MATERIALS[material_name]
+    k_line = f"k_w_per_m_k = {m['k_w_per_m_k']}\n" if "k_w_per_m_k" in m else ""
     return (
         "[material]\n"
         f'name = "{material_name}"\n'
         f"E_mpa = {m['E_mpa']}\n"
         f"nu = {m['nu']}\n"
         f"yield_mpa = {m['yield_mpa']}\n"
+        f"{k_line}"
     )
 
 
@@ -187,6 +195,24 @@ def _render_preset_toml(
             f'[export]\nstl_path = "{stl_out}"\nmax_volume_drift_pct = 2.0\n'
         )
 
+    if preset == "heat_sink":
+        vf = float(ov.get("volume_fraction", 0.35))
+        power_w = float(ov.get("power_w", 100.0))
+        sink_t = float(ov.get("sink_temp_c", 25.0))
+        smooth = int(ov.get("smooth_iters", 8))
+        return (
+            f'[meta]\nname = "heat-sink-3d"\nphysics = "thermal"\n\n'
+            f"[design_space]\nlength_mm = 64.0\nheight_mm = 24.0\nwidth_mm = 24.0\nvoxel_mm = 4.0\n\n"
+            f"{mat_toml}\n"
+            f'[boundary]\nfixed_face = "y_min"\nbox_min_mm = [20.0, 0.0, 4.0]\nbox_max_mm = [44.0, 0.0, 20.0]\nsink_temp_c = {sink_t}\n\n'
+            f'[[heat_loads]]\nname = "cpu_die_flux"\nkind = "surface"\nface = "y_max"\nregion = "full_face"\n'
+            f"box_min_mm = [12.0, 24.0, 4.0]\nbox_max_mm = [52.0, 24.0, 20.0]\npower_w = {power_w}\n\n"
+            f"[optimize]\nvolume_fraction = {vf}\nmin_thickness_mm = 8.0\nk_min_ratio = 1e-4\n"
+            f"penalty_schedule = [1.0, 2.0, 3.0]\nbeta_schedule = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0]\n"
+            f'max_iters_per_stage = 30\nmove_limit = 0.2\ntol = 0.01\nsymmetry = ["x", "z"]\nam_overhang_axis = "+y"\n\n'
+            f'[export]\nstl_path = "{stl_out}"\nmax_volume_drift_pct = 2.0\nsmooth_iters = {smooth}\n'
+        )
+
     # preset == "mac_leg"
     sf = float(ov.get("target_safety_factor", 4.0))
     return (
@@ -226,32 +252,43 @@ def init_spec(
 
 
 def inspect_spec(spec_path: str | Path) -> dict[str, Any]:
-    """instant preflight check: dims, DOFs, solver choice, passive fractions, and RAM estimate."""
+    """instant preflight check: physics, dims, DOFs, solver choice, passive fractions, and RAM."""
     spec = load_spec(spec_path)
     ds = spec.design_space
     grid = VoxelGrid(ds.nx, ds.ny, ds.nz, ds.voxel_mm)
-    passive_solid, passive_void, _, _, _ = _build_passive_masks(grid, spec)
-    n_free = grid.n_dof - 3 * len(grid.boundary_nodes(spec.boundary))
     mg = mgcg_status()
 
-    if n_free <= FEASolver.DIRECT_DOF_CUTOFF:
-        solver_choice = "direct(splu)"
-        est_ram_mb = round(max(40.0, n_free * 0.018), 1)
-    elif mg["available"]:
-        solver_choice = "mgcg(c99+omp)" if mg["openmp_enabled"] else "mgcg(c99)"
-        est_ram_mb = round(max(60.0, grid.n_elem * 0.008), 1)
+    if spec.physics == "thermal":
+        passive_solid, passive_void, _, _ = _build_thermal_masks(grid, spec)
+        n_dofs = grid.n_nodes
+        n_free = n_dofs - len(grid.boundary_nodes(spec.boundary))
+        solver_choice = "direct(splu)" if n_free <= ThermalFEASolver.DIRECT_DOF_CUTOFF else "amg(rs)+cg"
+        est_ram_mb = round(max(25.0, n_free * 0.008), 1)
+        n_loads = len(spec.heat_loads)
     else:
-        solver_choice = "amg+bsr3"
-        est_ram_mb = round(max(60.0, grid.n_elem * 0.016), 1)
+        passive_solid, passive_void, _, _, _ = _build_passive_masks(grid, spec)
+        n_dofs = grid.n_dof
+        n_free = n_dofs - 3 * len(grid.boundary_nodes(spec.boundary))
+        if n_free <= FEASolver.DIRECT_DOF_CUTOFF:
+            solver_choice = "direct(splu)"
+            est_ram_mb = round(max(40.0, n_free * 0.018), 1)
+        elif mg["available"]:
+            solver_choice = "mgcg(c99+omp)" if mg["openmp_enabled"] else "mgcg(c99)"
+            est_ram_mb = round(max(60.0, grid.n_elem * 0.008), 1)
+        else:
+            solver_choice = "amg+bsr3"
+            est_ram_mb = round(max(60.0, grid.n_elem * 0.016), 1)
+        n_loads = len(spec.loads)
 
     return {
         "name": spec.name,
+        "physics": spec.physics,
         "spec_path": str(spec.source_path),
         "grid": f"{ds.nx}x{ds.ny}x{ds.nz}",
         "dimensions_mm": [ds.length_mm, ds.height_mm, ds.width_mm],
         "voxel_mm": ds.voxel_mm,
         "n_elems": grid.n_elem,
-        "n_dofs": grid.n_dof,
+        "n_dofs": n_dofs,
         "n_free_dofs": n_free,
         "auto_solver": solver_choice,
         "est_ram_mb": est_ram_mb,
@@ -260,8 +297,9 @@ def inspect_spec(spec_path: str | Path) -> dict[str, Any]:
             "E_mpa": spec.material.E_mpa,
             "nu": spec.material.nu,
             "yield_mpa": spec.material.yield_mpa,
+            "k_w_per_m_k": spec.material.k_w_per_m_k,
         },
-        "n_loads": len(spec.loads),
+        "n_loads": n_loads,
         "passive_solid_pct": round(float(np.mean(passive_solid)) * 100.0, 2),
         "passive_void_pct": round(float(np.mean(passive_void)) * 100.0, 2),
         "optimizer": spec.optimize.optimizer,
@@ -271,15 +309,19 @@ def inspect_spec(spec_path: str | Path) -> dict[str, Any]:
         "reinforce_max_rounds": spec.optimize.reinforce_max_rounds,
         "am_overhang_axis": spec.optimize.am_overhang_axis,
         "symmetry": list(spec.optimize.symmetry),
+        "smooth_iters": spec.export.smooth_iters,
         "stl_path": str(spec.export.stl_path),
     }
 
 
 def validate_spec(spec_path: str | Path) -> dict[str, Any]:
-    """run the CalculiX C3D8 + Euler-Bernoulli validation gate and return a dict."""
+    """run the CalculiX C3D8 / DC3D8 validation gate and return a dict."""
     spec = load_spec(spec_path)
-    report = run_validation_gate(spec)
-    return {"spec": spec.name, "gate": asdict(report)}
+    if spec.physics == "thermal":
+        report = run_thermal_validation_gate(spec)
+    else:
+        report = run_validation_gate(spec)
+    return {"spec": spec.name, "physics": spec.physics, "gate": asdict(report)}
 
 
 def run_spec(
@@ -287,21 +329,30 @@ def run_spec(
 ) -> dict[str, Any]:
     """run full pipeline (optional gate -> SIMP -> optional solid ccx verify -> watertight STL)."""
     spec = load_spec(spec_path)
-    gate_report = None if skip_gate else run_validation_gate(spec)
-    simp_res = run_simp(spec)
     ds = spec.design_space
     grid = VoxelGrid(ds.nx, ds.ny, ds.nz, ds.voxel_mm)
-    ver_report = None if skip_verify else verify_optimized_with_calculix(spec, grid, simp_res)
+
+    if spec.physics == "thermal":
+        gate_report = None if skip_gate else run_thermal_validation_gate(spec)
+        simp_res = run_thermal_simp(spec)
+        ver_report = None if skip_verify else verify_thermal_with_calculix(spec, grid, simp_res)
+    else:
+        gate_report = None if skip_gate else run_validation_gate(spec)
+        simp_res = run_simp(spec)
+        ver_report = None if skip_verify else verify_optimized_with_calculix(spec, grid, simp_res)
+
     stl_audit = export_watertight_stl(
         rho_phys=simp_res.rho_phys,
         grid=grid,
         stl_path=spec.export.stl_path,
         max_volume_drift_pct=spec.export.max_volume_drift_pct,
+        smooth_iters=spec.export.smooth_iters,
     )
     stl_dict = asdict(stl_audit)
     stl_dict["stl_path"] = str(stl_audit.stl_path)
     return {
         "spec": spec.name,
+        "physics": spec.physics,
         "gate": None if gate_report is None else asdict(gate_report),
         "simp": {k: v for k, v in asdict(simp_res).items() if k != "rho_phys"},
         "verify": None if ver_report is None else asdict(ver_report),

@@ -19,6 +19,10 @@ from hephaestus.modules.structural.fea import SolverError
 from hephaestus.modules.structural.gate import ValidationGateError
 from hephaestus.modules.structural.simp import OptimizationError
 from hephaestus.modules.structural.verify import PostVerifyError
+from hephaestus.modules.thermal.fea import ThermalSolverError
+from hephaestus.modules.thermal.gate import ThermalValidationGateError
+from hephaestus.modules.thermal.simp import ThermalOptimizationError
+from hephaestus.modules.thermal.verify import ThermalVerifyError
 
 SUPPORTED_PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
 DEFAULT_PROTOCOL = "2025-03-26"
@@ -36,25 +40,25 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "list_presets",
-        "description": "List built-in mechanical design presets (cantilever, cantilever_am, bracket_multiload, l_bracket, mac_leg) and material datasheet presets.",
+        "description": "List built-in mechanical & thermal presets (cantilever, cantilever_am, bracket_multiload, l_bracket, mac_leg, heat_sink) and material datasheet presets (including Cu110 copper).",
         "inputSchema": {"type": "object", "properties": {}},
         "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
     },
     {
         "name": "create_spec",
         "description": (
-            "Generate and validate a TOML engineering spec file from a built-in preset and material, "
-            "with optional geometry, volume fraction, stress limit, safety factor, or 45-deg AM overhang overrides."
+            "Generate and validate a TOML engineering spec file from a built-in mechanical or thermal preset, "
+            "with optional geometry, volume fraction, stress limit, safety factor, power/smoothing, or 45-deg AM overhang overrides."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "preset": {"type": "string", "description": "Preset name (e.g. 'cantilever', 'cantilever_am', 'bracket_multiload', 'l_bracket', 'mac_leg')"},
+                "preset": {"type": "string", "description": "Preset name (e.g. 'cantilever', 'cantilever_am', 'bracket_multiload', 'l_bracket', 'mac_leg', 'heat_sink')"},
                 "out_path": {"type": "string", "description": "Destination .toml path to write"},
-                "material": {"type": "string", "description": "Material preset name (default: 'Al6061-T6')"},
+                "material": {"type": "string", "description": "Material preset name (default: 'Al6061-T6'; use 'Cu110' for copper heat sinks)"},
                 "overrides": {
                     "type": "object",
-                    "description": "Optional overrides such as length_mm, height_mm, width_mm, voxel_mm, volume_fraction, max_stress_mpa, target_safety_factor, am_overhang_axis, symmetry",
+                    "description": "Optional overrides such as length_mm, height_mm, width_mm, voxel_mm, volume_fraction, max_stress_mpa, target_safety_factor, power_w, smooth_iters, am_overhang_axis, symmetry",
                 },
             },
             "required": ["preset", "out_path"],
@@ -63,7 +67,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "inspect_spec",
-        "description": "Instant preflight check on a TOML spec: grid size, voxel/DOF counts, auto-selected solver, passive solid/void percentages, and RAM estimate.",
+        "description": "Instant preflight check on a TOML spec: physics, grid size, voxel/DOF counts, auto-selected solver, passive solid/void percentages (including CAD STL envelopes), and RAM estimate.",
         "inputSchema": {
             "type": "object",
             "properties": {"spec_path": {"type": "string", "description": "Path to .toml spec file"}},
@@ -73,7 +77,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "validate_physics",
-        "description": "Run the HEPHAESTUS C3D8 FEA solver against CalculiX (ccx) and Euler-Bernoulli beam theory before optimising.",
+        "description": "Run the HEPHAESTUS C3D8 structural or DC3D8 thermal FEA solver against CalculiX (ccx) and Euler-Bernoulli / 1D Fourier theory before optimising.",
         "inputSchema": {
             "type": "object",
             "properties": {"spec_path": {"type": "string", "description": "Path to .toml spec file"}},
@@ -84,8 +88,8 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "optimize_part",
         "description": (
-            "Run full generative topology optimisation from a TOML spec: optional pre-gate, SIMP (OC or stress-constrained MMA), "
-            "post-opt solid-only CalculiX verification, and audited watertight binary STL export."
+            "Run full structural or thermal generative topology optimisation from a TOML spec: optional pre-gate, SIMP (OC/MMA/RSI), "
+            "post-opt solid-only CalculiX verification, optional Taubin surface smoothing, and audited watertight binary STL export."
         ),
         "inputSchema": {
             "type": "object",
@@ -163,6 +167,10 @@ def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         ValidationGateError,
         OptimizationError,
         PostVerifyError,
+        ThermalSolverError,
+        ThermalValidationGateError,
+        ThermalOptimizationError,
+        ThermalVerifyError,
         MeshAuditError,
         ValueError,
         OSError,

@@ -196,6 +196,8 @@ def _build_passive_masks(
         passive_solid |= grid.region_elements(prim)
 
     passive_void = np.zeros(grid.n_elem, dtype=bool)
+    if spec.design_space.stl_envelope is not None:
+        passive_void |= ~grid.envelope_elements(spec.design_space.stl_envelope)
     for prim in spec.keep_out:
         passive_void |= grid.region_elements(prim)
 
