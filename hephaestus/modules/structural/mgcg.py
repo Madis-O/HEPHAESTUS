@@ -13,9 +13,14 @@ import time
 
 import numpy as np
 from scipy import sparse
+from scipy.ndimage import maximum_filter
 from scipy.sparse import linalg as spla
 
+from pyamg.relaxation.relaxation import block_jacobi
+from pyamg.util.utils import get_block_diag
+
 from hephaestus.core.grid import VoxelGrid
+from hephaestus.modules.structural import galerkin
 from hephaestus.modules.structural.element import stiffness_matrix_unit
 
 _C_DBL_PTR = ctypes.POINTER(ctypes.c_double)
@@ -182,9 +187,10 @@ class _MGLevel:
     x_buf: np.ndarray
     r_buf: np.ndarray
     e_elem: np.ndarray | None = None
-    coarse_rows: np.ndarray | None = None
-    coarse_cols: np.ndarray | None = None
     coarse_lu: object | None = None
+    K_bc: sparse.csr_matrix | None = None    # galerkin levels (1+) only
+    P: sparse.csr_matrix | None = None       # prolongation to this level from the next one
+    dinv_blk: np.ndarray | None = None
 
 
 class MGCGSolver:
@@ -203,9 +209,8 @@ class MGCGSolver:
         if self.lib is None:
             return
 
-        fixed_face = self._infer_fixed_face(grid, fixed_dofs)
-        if fixed_face is None:
-            return
+        if len(fixed_dofs) == 0:
+            return  # nothing clamped = singular, let amg/direct scream about it
 
         # build anisotropic geometric hierarchy until small enough for instant direct coarse LU
         cur = grid
@@ -222,9 +227,6 @@ class MGCGSolver:
             can_coarsen = (sx > 1 or sy > 1 or sz > 1) and cur.n_dof > 600
 
             if not can_coarsen:
-                dofs = cur.elem_dofs
-                rows = np.repeat(dofs, 24, axis=1).ravel()
-                cols = np.tile(dofs, (1, 24)).ravel()
                 self.levels.append(
                     _MGLevel(
                         grid=cur,
@@ -236,8 +238,6 @@ class MGCGSolver:
                         b_buf=np.zeros(cur.n_dof, dtype=np.float64),
                         x_buf=np.zeros(cur.n_dof, dtype=np.float64),
                         r_buf=np.zeros(cur.n_dof, dtype=np.float64),
-                        coarse_rows=rows,
-                        coarse_cols=cols,
                     )
                 )
                 break
@@ -263,59 +263,81 @@ class MGCGSolver:
                 dy=cur.dy * sy,
                 dz=cur.dz * sz,
             )
-            nodes_c = cur.face_nodes(fixed_face)
-            cur_fixed = np.empty(3 * len(nodes_c), dtype=np.int64)
-            cur_fixed[0::3] = 3 * nodes_c
-            cur_fixed[1::3] = 3 * nodes_c + 1
-            cur_fixed[2::3] = 3 * nodes_c + 2
+            cur_fixed = self._coarsen_fixed(fmask, (cur.nx * sx, cur.ny * sy, cur.nz * sz), (sx, sy, sz))
 
         self.supported = len(self.levels) >= 2
+        if self.supported:
+            # galerkin setup: child blocks for level 0 -> 1, coarse gather indices, sparse P below that
+            l0, l1 = self.levels[0], self.levels[1]
+            self._blocks = galerkin.child_blocks(l0.ke_unit, l0.stride_to_next)
+            dofs = l1.grid.elem_dofs
+            self._l1_rows = np.repeat(dofs, 24, axis=1).ravel()
+            self._l1_cols = np.tile(dofs, (1, 24)).ravel()
+            for lvl in self.levels[1:]:
+                if lvl.stride_to_next is not None:
+                    g = lvl.grid
+                    lvl.P = galerkin.prolongation((g.nx, g.ny, g.nz), lvl.stride_to_next)
 
     @staticmethod
-    def _infer_fixed_face(grid: VoxelGrid, fixed_dofs: np.ndarray) -> str | None:
-        for face in ("x_min", "x_max", "y_min", "y_max", "z_min", "z_max"):
-            nodes = grid.face_nodes(face)
-            expected = np.empty(3 * len(nodes), dtype=np.int64)
-            expected[0::3] = 3 * nodes
-            expected[1::3] = 3 * nodes + 1
-            expected[2::3] = 3 * nodes + 2
-            expected.sort()
-            if len(expected) == len(fixed_dofs) and np.array_equal(expected, fixed_dofs):
-                return face
-        return None
+    def _coarsen_fixed(fine_free: np.ndarray, fine_dims: tuple[int, int, int], stride: tuple[int, int, int]) -> np.ndarray:
+        """clamp a coarse node (per dof) if any fine node it covers is clamped. any clamp works now, bolt rings
+        included, and a thin ring can't vanish on the coarse levels and leave the coarse LU singular."""
+        nx, ny, nz = fine_dims
+        sx, sy, sz = stride
+        out = []
+        for c in range(3):
+            fixed_3d = np.reshape(fine_free[c::3] == 0, (nx + 1, ny + 1, nz + 1), order="F")
+            grown = maximum_filter(fixed_3d, size=(2 * sx - 1, 2 * sy - 1, 2 * sz - 1), mode="constant")
+            coarse = grown[::sx, ::sy, ::sz].reshape(-1, order="F")
+            out.append(3 * np.flatnonzero(coarse) + c)
+        return np.sort(np.concatenate(out))
 
     def prepare(self, E_elem: np.ndarray) -> None:
-        """rediscretize coarse stiffness fields, invert 3x3 smoother blocks, factorize coarse LU."""
-        cur_e = np.ascontiguousarray(E_elem, dtype=np.float64)
-        for lvl in self.levels:
-            lvl.e_elem = cur_e
-            g = lvl.grid
+        """level 0: invert 3x3 smoother blocks in C. levels 1+: galerkin P^T K P, block jacobi, coarse LU."""
+        e0 = np.ascontiguousarray(E_elem, dtype=np.float64)
+        l0 = self.levels[0]
+        g0 = l0.grid
+        l0.e_elem = e0
+        self.lib.c3d8_block_diag_inv(
+            g0.nx, g0.ny, g0.nz,
+            _dptr(l0.ke_unit), _dptr(e0), _u8ptr(l0.free_mask), _dptr(l0.d_inv),
+        )
+        K = galerkin.level1_matrix(
+            e0, (g0.nx, g0.ny, g0.nz), l0.stride_to_next, self._blocks,
+            self._l1_rows, self._l1_cols, self.levels[1].grid.n_dof,
+        )
+        for lvl in self.levels[1:]:
+            lvl.K_bc = galerkin.with_bcs(K, lvl.free_mask)
             if lvl.stride_to_next is None:
-                vals = (cur_e[:, None] * lvl.ke_unit.ravel()[None, :]).ravel()
-                K = sparse.coo_matrix((vals, (lvl.coarse_rows, lvl.coarse_cols)), shape=(g.n_dof, g.n_dof)).tocsr()
-                K.sum_duplicates()
-                fd = lvl.free_dofs
-                K_ff = K[fd, :][:, fd].tocsc()
-                lvl.coarse_lu = spla.splu(K_ff)
-            else:
-                self.lib.c3d8_block_diag_inv(
-                    g.nx, g.ny, g.nz,
-                    _dptr(lvl.ke_unit), _dptr(cur_e), _u8ptr(lvl.free_mask), _dptr(lvl.d_inv),
-                )
-                sx, sy, sz = lvl.stride_to_next
-                cnx, cny, cnz = g.nx // sx, g.ny // sy, g.nz // sz
-                e_3d = np.reshape(cur_e, (g.nx, g.ny, g.nz), order="F")
-                e_blk = np.reshape(e_3d, (cnx, sx, cny, sy, cnz, sz), order="F")
-                cur_e = np.ascontiguousarray(np.mean(e_blk, axis=(1, 3, 5)).reshape(-1, order="F"))
+                lvl.coarse_lu = spla.splu(lvl.K_bc.tocsc())
+                break
+            lvl.dinv_blk = get_block_diag(lvl.K_bc.tobsr(blocksize=(3, 3)), blocksize=3, inv_flag=True)
+            K = (lvl.P.T @ K @ lvl.P).tocsr()
+
+    def _v_cycle_sparse(self, lvl_idx: int, b: np.ndarray, x: np.ndarray) -> None:
+        """same symmetric V-cycle as level 0 but on the assembled galerkin matrices"""
+        lvl = self.levels[lvl_idx]
+        x.fill(0.0)
+        if lvl.stride_to_next is None:
+            x[:] = lvl.coarse_lu.solve(b)
+            x[lvl.free_mask == 0] = 0.0
+            return
+        A = lvl.K_bc
+        block_jacobi(A, x, b, Dinv=lvl.dinv_blk, blocksize=3, iterations=self.N_SMOOTH, omega=self.OMEGA)
+        nxt = self.levels[lvl_idx + 1]
+        nxt.b_buf[:] = lvl.P.T @ (b - A @ x)
+        nxt.b_buf[nxt.free_mask == 0] = 0.0
+        self._v_cycle_sparse(lvl_idx + 1, nxt.b_buf, nxt.x_buf)
+        x += lvl.P @ nxt.x_buf
+        x[lvl.free_mask == 0] = 0.0
+        block_jacobi(A, x, b, Dinv=lvl.dinv_blk, blocksize=3, iterations=self.N_SMOOTH, omega=self.OMEGA)
 
     def _v_cycle(self, lvl_idx: int, b: np.ndarray, x: np.ndarray) -> None:
         lvl = self.levels[lvl_idx]
         g = lvl.grid
 
-        if lvl.stride_to_next is None:
-            fd = lvl.free_dofs
-            x.fill(0.0)
-            x[fd] = lvl.coarse_lu.solve(b[fd])
+        if lvl_idx > 0:
+            self._v_cycle_sparse(lvl_idx, b, x)
             return
 
         # sweep 0 from x=0 skips an extra matvec: x = omega * D_inv @ b
