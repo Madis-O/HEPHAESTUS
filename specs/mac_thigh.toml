@@ -1,0 +1,131 @@
+# mac-thigh — Mac's thigh from MCFD gen/topopt_thigh.py + linkage.py, now as the real part instead of a box.
+# x = along the thigh (hip axis at 54, knee axis at 304), y = fore-aft, z = joint axis (z_max = motor side).
+# envelope comes from specs/mac_thigh_envelope.py (round ends + linkage sweep cut out of the slot), run that first.
+# loads = knee pin push on both cheek bores, rigid-hub smeared like MCFD ring_load. MCFD -> here: (-z, -x, y), same for moments.
+# brake/push are within 4% of stand so they're left out like MCFD does, knock is in for the sideways + twist.
+# box 336x112x48 halves clean at 4 and 2 mm. mma + p 3 + beta to 32 + normalized loads = no more strings (smoke 4, 9.5 min at 4 mm).
+
+[meta]
+name = "mac-thigh"
+
+[design_space]
+length_mm = 336.0
+height_mm = 112.0
+width_mm = 48.0
+voxel_mm = 4.0
+stl_envelope = "../out/mac_thigh_envelope.stl"
+
+[material]
+name = "Al6061-T6"
+E_mpa = 68900.0
+nu = 0.33
+yield_mpa = 276.0
+
+# motor flange, ~80 mm bolt circle on the motor side face
+[boundary]
+fixed_face = "z_max"
+ring_center_mm = [54.0, 56.0, 48.0]
+ring_axis = "z"
+ring_r_mm = [30.0, 45.0]
+
+[[loads]]
+name = "stand"
+region = "bore"
+center_mm = [304.0, 56.0, 24.0]
+axis = "z"
+radius_mm = 10.0
+spans_mm = [[0.0, 16.0], [32.0, 48.0]]
+force_n = [3464.9, 688.4, 0.0]
+
+[[loads]]
+name = "side"
+region = "bore"
+center_mm = [304.0, 56.0, 24.0]
+axis = "z"
+radius_mm = 10.0
+spans_mm = [[0.0, 16.0], [32.0, 48.0]]
+force_n = [3464.9, 688.4, 330.0]
+moment_nm = [-80.54, -17.89, 0.0]
+
+[[loads]]
+name = "crouch"
+region = "bore"
+center_mm = [304.0, 56.0, 24.0]
+axis = "z"
+radius_mm = 10.0
+spans_mm = [[0.0, 16.0], [32.0, 48.0]]
+force_n = [6496.1, 720.0, 0.0]
+
+[[loads]]
+name = "knock"
+region = "bore"
+center_mm = [304.0, 56.0, 24.0]
+axis = "z"
+radius_mm = 10.0
+spans_mm = [[0.0, 16.0], [32.0, 48.0]]
+force_n = [0.0, 0.0, 550.0]
+moment_nm = [-134.23, -29.81, 0.0]
+
+# crank shaft comes through the hollow hip motor
+[[keep_out]]
+name = "hip_bore"
+shape = "cylinder"
+center_mm = [54.0, 56.0, 24.0]
+axis = "z"
+radius_mm = 12.5
+length_mm = 48.0
+
+[[keep_out]]
+name = "knee_bore"
+shape = "cylinder"
+center_mm = [304.0, 56.0, 24.0]
+axis = "z"
+radius_mm = 10.0
+length_mm = 48.0
+
+# solid rings: flange the bolts sit on, bearing seat in each cheek
+[[keep_in]]
+name = "flange"
+shape = "cylinder"
+center_mm = [54.0, 56.0, 45.5]
+axis = "z"
+radius_mm = 45.0
+inner_radius_mm = 30.0
+length_mm = 5.0
+
+[[keep_in]]
+name = "knee_seat_low"
+shape = "cylinder"
+center_mm = [304.0, 56.0, 8.0]
+axis = "z"
+radius_mm = 18.0
+inner_radius_mm = 10.0
+length_mm = 16.0
+
+[[keep_in]]
+name = "knee_seat_high"
+shape = "cylinder"
+center_mm = [304.0, 56.0, 40.0]
+axis = "z"
+radius_mm = 18.0
+inner_radius_mm = 10.0
+length_mm = 16.0
+
+[optimize]
+optimizer = "mma"
+objective = "min_compliance"
+volume_fraction = 0.12
+min_thickness_mm = 12.0
+penalty_schedule = [3.0]
+beta_schedule = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0]
+max_iters_per_stage = 40
+normalize_loads = true
+move_limit = 0.2
+tol = 0.01
+reinforce_max_rounds = 0
+
+[export]
+stl_path = "out/mac_thigh.stl"
+max_volume_drift_pct = 2.0
+upsample = 2
+smooth_iters = 20
