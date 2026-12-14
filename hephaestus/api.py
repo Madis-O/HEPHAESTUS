@@ -19,6 +19,7 @@ from hephaestus import __version__
 from hephaestus.core.grid import VoxelGrid
 from hephaestus.core.spec import SpecError, load_spec
 from hephaestus.core.stl import audit_stl_file, export_watertight_stl
+from hephaestus.core.sweep import run_pareto_sweep
 from hephaestus.modules.structural.calculix import ccx_version, find_ccx, has_ccx
 from hephaestus.modules.structural.fea import FEASolver
 from hephaestus.modules.structural.gate import run_validation_gate
@@ -29,17 +30,20 @@ from hephaestus.modules.thermal.fea import ThermalFEASolver
 from hephaestus.modules.thermal.gate import run_thermal_validation_gate
 from hephaestus.modules.thermal.simp import _build_thermal_masks, run_thermal_simp
 from hephaestus.modules.thermal.verify import verify_thermal_with_calculix
+from hephaestus.modules.thermomechanical.gate import run_tm_validation_gate
+from hephaestus.modules.thermomechanical.simp import _build_tm_masks, run_tm_simp
+from hephaestus.modules.thermomechanical.verify import verify_tm_with_calculix
 
-# standard engineering material presets (units: MPa, Poisson ratio dimensionless, W/(m*K))
+# standard engineering material presets (MPa, W/(m*K), 1/K, g/cm^3)
 MATERIALS: dict[str, dict[str, Any]] = {
-    "Al6061-T6": {"E_mpa": 68900.0, "nu": 0.33, "yield_mpa": 276.0, "k_w_per_m_k": 167.0, "note": "6061-T6 aluminum"},
-    "Al7075-T6": {"E_mpa": 71700.0, "nu": 0.33, "yield_mpa": 503.0, "k_w_per_m_k": 130.0, "note": "7075-T6 aerospace aluminum"},
-    "Cu110": {"E_mpa": 117000.0, "nu": 0.34, "yield_mpa": 210.0, "k_w_per_m_k": 398.0, "note": "C11000 copper (LPBF heat sinks)"},
-    "Ti6Al4V": {"E_mpa": 113800.0, "nu": 0.34, "yield_mpa": 880.0, "k_w_per_m_k": 6.7, "note": "Grade 5 titanium (DMLS/LPBF)"},
-    "SS316L": {"E_mpa": 193000.0, "nu": 0.30, "yield_mpa": 290.0, "k_w_per_m_k": 16.3, "note": "316L stainless steel"},
-    "PLA": {"E_mpa": 3500.0, "nu": 0.36, "yield_mpa": 50.0, "k_w_per_m_k": 0.13, "note": "FDM PLA"},
-    "PETG": {"E_mpa": 2100.0, "nu": 0.38, "yield_mpa": 45.0, "k_w_per_m_k": 0.20, "note": "FDM PETG"},
-    "CF-Nylon": {"E_mpa": 7500.0, "nu": 0.35, "yield_mpa": 95.0, "k_w_per_m_k": 0.45, "note": "carbon-fiber reinforced PA12"},
+    "Al6061-T6": {"E_mpa": 68900.0, "nu": 0.33, "yield_mpa": 276.0, "k_w_per_m_k": 167.0, "alpha_cte": 23.1e-6, "density_g_cm3": 2.70, "note": "6061-T6 aluminum"},
+    "Al7075-T6": {"E_mpa": 71700.0, "nu": 0.33, "yield_mpa": 503.0, "k_w_per_m_k": 130.0, "alpha_cte": 23.4e-6, "density_g_cm3": 2.81, "note": "7075-T6 aerospace aluminum"},
+    "Cu110": {"E_mpa": 117000.0, "nu": 0.34, "yield_mpa": 210.0, "k_w_per_m_k": 398.0, "alpha_cte": 16.5e-6, "density_g_cm3": 8.94, "note": "C11000 copper (LPBF heat sinks)"},
+    "Ti6Al4V": {"E_mpa": 113800.0, "nu": 0.34, "yield_mpa": 880.0, "k_w_per_m_k": 6.7, "alpha_cte": 8.6e-6, "density_g_cm3": 4.43, "note": "Grade 5 titanium (DMLS/LPBF)"},
+    "SS316L": {"E_mpa": 193000.0, "nu": 0.30, "yield_mpa": 290.0, "k_w_per_m_k": 16.3, "alpha_cte": 16.0e-6, "density_g_cm3": 8.00, "note": "316L stainless steel"},
+    "PLA": {"E_mpa": 3500.0, "nu": 0.36, "yield_mpa": 50.0, "k_w_per_m_k": 0.13, "alpha_cte": 68.0e-6, "density_g_cm3": 1.24, "note": "FDM PLA"},
+    "PETG": {"E_mpa": 2100.0, "nu": 0.38, "yield_mpa": 45.0, "k_w_per_m_k": 0.20, "alpha_cte": 60.0e-6, "density_g_cm3": 1.27, "note": "FDM PETG"},
+    "CF-Nylon": {"E_mpa": 7500.0, "nu": 0.35, "yield_mpa": 95.0, "k_w_per_m_k": 0.45, "alpha_cte": 25.0e-6, "density_g_cm3": 1.40, "note": "carbon-fiber reinforced PA12"},
 }
 
 PRESET_DESCRIPTIONS: dict[str, str] = {
@@ -49,6 +53,7 @@ PRESET_DESCRIPTIONS: dict[str, str] = {
     "l_bracket": "80x80x12 mm L-bracket with sharp inner corner + stress-constrained MMA",
     "mac_leg": "160x40x16 mm robot leg link with 2 Z bearing bores + 2 loads + min-mass SF",
     "heat_sink": "64x24x24 mm 45-deg AM thermal heat sink (DC3D8, Cu110, Taubin-smoothed STL)",
+    "hot_bracket": "64x32x16 mm coupled thermo-mechanical bracket (DC3D8 + C3D8 + CTE expansion)",
 }
 
 
@@ -96,6 +101,7 @@ def _material_block(material_name: str) -> str:
         )
     m = MATERIALS[material_name]
     k_line = f"k_w_per_m_k = {m['k_w_per_m_k']}\n" if "k_w_per_m_k" in m else ""
+    a_line = f"alpha_cte = {m['alpha_cte']}\n" if "alpha_cte" in m else ""
     return (
         "[material]\n"
         f'name = "{material_name}"\n'
@@ -103,6 +109,7 @@ def _material_block(material_name: str) -> str:
         f"nu = {m['nu']}\n"
         f"yield_mpa = {m['yield_mpa']}\n"
         f"{k_line}"
+        f"{a_line}"
     )
 
 
@@ -213,6 +220,26 @@ def _render_preset_toml(
             f'[export]\nstl_path = "{stl_out}"\nmax_volume_drift_pct = 2.0\nsmooth_iters = {smooth}\n'
         )
 
+    if preset == "hot_bracket":
+        vf = float(ov.get("volume_fraction", 0.40))
+        power_w = float(ov.get("power_w", 10.0))
+        fy = float(ov.get("force_y_n", -1500.0))
+        th_w = float(ov.get("thermal_weight", 0.5))
+        smooth = int(ov.get("smooth_iters", 6))
+        return (
+            f'[meta]\nname = "hot-bracket-tm"\nphysics = "thermomechanical"\n\n'
+            f"[design_space]\nlength_mm = 64.0\nheight_mm = 32.0\nwidth_mm = 16.0\nvoxel_mm = 4.0\n\n"
+            f"{mat_toml}\n"
+            f'[boundary]\nfixed_face = "x_min"\nsink_temp_c = 25.0\n\n'
+            f'[[loads]]\nname = "thruster_shear"\nface = "x_max"\nregion = "full_face"\nforce_n = [0.0, {fy}, 0.0]\n\n'
+            f'[[heat_loads]]\nname = "thruster_plume_heat"\nkind = "surface"\nface = "x_max"\nregion = "full_face"\npower_w = {power_w}\n\n'
+            f'[optimize]\noptimizer = "mma"\nvolume_fraction = {vf}\nmin_thickness_mm = 8.0\n'
+            f"thermal_weight = {th_w}\nk_min_ratio = 1e-4\n"
+            f"penalty_schedule = [1.0, 2.0, 3.0]\nbeta_schedule = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0]\n"
+            f'max_iters_per_stage = 30\nmove_limit = 0.2\ntol = 0.01\nsymmetry = ["z"]\n\n'
+            f'[export]\nstl_path = "{stl_out}"\nmax_volume_drift_pct = 2.0\nsmooth_iters = {smooth}\n'
+        )
+
     # preset == "mac_leg"
     sf = float(ov.get("target_safety_factor", 4.0))
     return (
@@ -266,7 +293,12 @@ def inspect_spec(spec_path: str | Path) -> dict[str, Any]:
         est_ram_mb = round(max(25.0, n_free * 0.008), 1)
         n_loads = len(spec.heat_loads)
     else:
-        passive_solid, passive_void, _, _, _ = _build_passive_masks(grid, spec)
+        if spec.physics == "thermomechanical":
+            passive_solid, passive_void, _, _, _ = _build_tm_masks(grid, spec)
+            n_loads = len(spec.loads) + len(spec.heat_loads)
+        else:
+            passive_solid, passive_void, _, _, _ = _build_passive_masks(grid, spec)
+            n_loads = len(spec.loads)
         n_dofs = grid.n_dof
         n_free = n_dofs - 3 * len(grid.boundary_nodes(spec.boundary))
         if n_free <= FEASolver.DIRECT_DOF_CUTOFF:
@@ -278,7 +310,6 @@ def inspect_spec(spec_path: str | Path) -> dict[str, Any]:
         else:
             solver_choice = "amg+bsr3"
             est_ram_mb = round(max(60.0, grid.n_elem * 0.016), 1)
-        n_loads = len(spec.loads)
 
     return {
         "name": spec.name,
@@ -315,10 +346,12 @@ def inspect_spec(spec_path: str | Path) -> dict[str, Any]:
 
 
 def validate_spec(spec_path: str | Path) -> dict[str, Any]:
-    """run the CalculiX C3D8 / DC3D8 validation gate and return a dict."""
+    """run the CalculiX C3D8 / DC3D8 / coupled validation gate and return a dict."""
     spec = load_spec(spec_path)
     if spec.physics == "thermal":
         report = run_thermal_validation_gate(spec)
+    elif spec.physics == "thermomechanical":
+        report = run_tm_validation_gate(spec)
     else:
         report = run_validation_gate(spec)
     return {"spec": spec.name, "physics": spec.physics, "gate": asdict(report)}
@@ -336,6 +369,10 @@ def run_spec(
         gate_report = None if skip_gate else run_thermal_validation_gate(spec)
         simp_res = run_thermal_simp(spec)
         ver_report = None if skip_verify else verify_thermal_with_calculix(spec, grid, simp_res)
+    elif spec.physics == "thermomechanical":
+        gate_report = None if skip_gate else run_tm_validation_gate(spec)
+        simp_res = run_tm_simp(spec)
+        ver_report = None if skip_verify else verify_tm_with_calculix(spec, grid, simp_res)
     else:
         gate_report = None if skip_gate else run_validation_gate(spec)
         simp_res = run_simp(spec)
@@ -358,6 +395,27 @@ def run_spec(
         "verify": None if ver_report is None else asdict(ver_report),
         "stl": stl_dict,
     }
+
+
+def run_sweep(
+    spec_path: str | Path,
+    volume_fractions: list[float] | None = None,
+    materials: list[str] | None = None,
+    out_dir: str | Path | None = None,
+    workers: int | None = None,
+    skip_gate: bool = True,
+    skip_verify: bool = True,
+) -> dict[str, Any]:
+    """run parallel multi-point (material x volume_fraction) Pareto trade study."""
+    return run_pareto_sweep(
+        spec_path=spec_path,
+        volume_fractions=volume_fractions,
+        materials=materials,
+        out_dir=out_dir,
+        workers=workers,
+        skip_gate=skip_gate,
+        skip_verify=skip_verify,
+    )
 
 
 def audit_stl(stl_path: str | Path) -> dict[str, Any]:

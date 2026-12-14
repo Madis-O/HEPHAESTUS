@@ -23,6 +23,9 @@ from hephaestus.modules.thermal.fea import ThermalSolverError
 from hephaestus.modules.thermal.gate import ThermalValidationGateError
 from hephaestus.modules.thermal.simp import ThermalOptimizationError
 from hephaestus.modules.thermal.verify import ThermalVerifyError
+from hephaestus.modules.thermomechanical.gate import TMValidationGateError
+from hephaestus.modules.thermomechanical.simp import TMOptimizationError
+from hephaestus.modules.thermomechanical.verify import TMVerifyError
 
 SUPPORTED_PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
 DEFAULT_PROTOCOL = "2025-03-26"
@@ -40,25 +43,25 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "list_presets",
-        "description": "List built-in mechanical & thermal presets (cantilever, cantilever_am, bracket_multiload, l_bracket, mac_leg, heat_sink) and material datasheet presets (including Cu110 copper).",
+        "description": "List built-in mechanical, thermal, & coupled thermo-mechanical presets (cantilever, cantilever_am, bracket_multiload, l_bracket, mac_leg, heat_sink, hot_bracket) and material datasheet presets.",
         "inputSchema": {"type": "object", "properties": {}},
         "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
     },
     {
         "name": "create_spec",
         "description": (
-            "Generate and validate a TOML engineering spec file from a built-in mechanical or thermal preset, "
+            "Generate and validate a TOML engineering spec file from a built-in structural, thermal, or thermo-mechanical preset, "
             "with optional geometry, volume fraction, stress limit, safety factor, power/smoothing, or 45-deg AM overhang overrides."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "preset": {"type": "string", "description": "Preset name (e.g. 'cantilever', 'cantilever_am', 'bracket_multiload', 'l_bracket', 'mac_leg', 'heat_sink')"},
+                "preset": {"type": "string", "description": "Preset name (e.g. 'cantilever', 'cantilever_am', 'bracket_multiload', 'l_bracket', 'mac_leg', 'heat_sink', 'hot_bracket')"},
                 "out_path": {"type": "string", "description": "Destination .toml path to write"},
-                "material": {"type": "string", "description": "Material preset name (default: 'Al6061-T6'; use 'Cu110' for copper heat sinks)"},
+                "material": {"type": "string", "description": "Material preset name (default: 'Al6061-T6'; e.g. 'Cu110', 'Ti6Al4V')"},
                 "overrides": {
                     "type": "object",
-                    "description": "Optional overrides such as length_mm, height_mm, width_mm, voxel_mm, volume_fraction, max_stress_mpa, target_safety_factor, power_w, smooth_iters, am_overhang_axis, symmetry",
+                    "description": "Optional overrides such as length_mm, height_mm, width_mm, voxel_mm, volume_fraction, max_stress_mpa, target_safety_factor, power_w, thermal_weight, smooth_iters, am_overhang_axis, symmetry",
                 },
             },
             "required": ["preset", "out_path"],
@@ -112,6 +115,22 @@ TOOLS: list[dict[str, Any]] = [
         },
         "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
     },
+    {
+        "name": "run_sweep",
+        "description": "Run a parallel (material x volume_fraction) Pareto trade study from a base TOML spec, flag non-dominated designs, and export STLs + sweep_summary.json.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "spec_path": {"type": "string", "description": "Base .toml spec path"},
+                "volume_fractions": {"type": "array", "items": {"type": "number"}, "description": "List of volume fractions to sweep (e.g. [0.25, 0.35, 0.45])"},
+                "materials": {"type": "array", "items": {"type": "string"}, "description": "List of material preset names (e.g. ['Al6061-T6', 'Ti6Al4V'])"},
+                "out_dir": {"type": "string", "description": "Output directory for variant STLs and sweep_summary.json"},
+                "workers": {"type": "integer", "description": "Parallel worker processes"},
+            },
+            "required": ["spec_path"],
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    },
 ]
 
 
@@ -159,6 +178,21 @@ def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         if name == "audit_stl":
             stl_path = _check_safe_path(args.get("stl_path"), "stl_path")
             return _tool_result(api.audit_stl(stl_path))
+        if name == "run_sweep":
+            spec_path = _check_safe_path(args.get("spec_path"), "spec_path")
+            out_dir = _check_safe_path(args["out_dir"], "out_dir") if args.get("out_dir") else None
+            vfs = [float(x) for x in args["volume_fractions"]] if args.get("volume_fractions") else None
+            mats = [str(x) for x in args["materials"]] if args.get("materials") else None
+            workers = int(args["workers"]) if args.get("workers") is not None else None
+            return _tool_result(
+                api.run_sweep(
+                    spec_path,
+                    volume_fractions=vfs,
+                    materials=mats,
+                    out_dir=out_dir,
+                    workers=workers,
+                )
+            )
         return _tool_result(f"unknown tool: {name!r}", is_error=True)
     except (
         SpecError,
@@ -171,6 +205,9 @@ def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         ThermalValidationGateError,
         ThermalOptimizationError,
         ThermalVerifyError,
+        TMValidationGateError,
+        TMOptimizationError,
+        TMVerifyError,
         MeshAuditError,
         ValueError,
         OSError,

@@ -39,13 +39,29 @@ from hephaestus.modules.thermal.verify import (
     ThermalVerifyReport,
     verify_thermal_with_calculix,
 )
+from hephaestus.modules.thermomechanical.gate import (
+    TMGateReport,
+    TMValidationGateError,
+    run_tm_validation_gate,
+)
+from hephaestus.modules.thermomechanical.simp import (
+    TMOptimizationError,
+    TMSimpResult,
+    run_tm_simp,
+)
+from hephaestus.modules.thermomechanical.verify import (
+    TMVerifyError,
+    TMVerifyReport,
+    verify_tm_with_calculix,
+)
 
 HELP_EXAMPLES = """examples:
   hephaestus doctor                                 check OS, C99/OpenMP MGCG, and CalculiX
   hephaestus init cantilever -o specs/my_beam.toml  generate a starter spec from a preset
   hephaestus inspect specs/cantilever.toml          instant preflight (DOFs, solver, RAM)
-  hephaestus validate specs/cantilever.toml         run CalculiX C3D8 + beam theory gate
+  hephaestus validate specs/cantilever.toml         run CalculiX + analytical physics gate
   hephaestus run specs/cantilever.toml              gate -> SIMP -> solid ccx verify -> STL
+  hephaestus sweep specs/cantilever.toml --vf 0.3,0.45 --materials Al6061-T6,Ti6Al4V
   hephaestus audit out/cantilever.stl               verify binary STL has 0 leaks/bad winding
   hephaestus mcp --print-config                     print Claude Code / Cursor MCP config
 """
@@ -203,6 +219,58 @@ def _print_thermal_verify_card(ver: ThermalVerifyReport, spec_name: str) -> None
     )
 
 
+def _print_tm_gate_card(report: TMGateReport, spec_name: str) -> None:
+    print_card(
+        tag="PASS",
+        title=f"thermomechanical gate ({spec_name})",
+        tldr=(
+            f"coupled DC3D8->C3D8 matches CalculiX within {report.disp_err_pct:.3f}% disp / "
+            f"{report.vm_rel_err_pct:.3f}% vM / {report.max_temp_err_pct:.4f}% dT"
+        ),
+        fields=[
+            ("patch test", f"free_exp={report.free_expansion_err_pct:.2e}%, clamp_sxx={report.clamped_stress_err_pct:.2e}%"),
+            ("temp max", f"{report.heph_max_temp_c:.3f} C vs {report.ccx_max_temp_c:.3f} C ccx ({report.max_temp_err_pct:.4f}% err)"),
+            ("disp err", f"{report.disp_err_pct:.4f}%  (gate <= 2.0%)"),
+            ("vm   err", f"{report.vm_rel_err_pct:.4f}%  (gate <= 5.0%)"),
+            ("runtime", f"{report.runtime_s:.2f}s"),
+        ],
+    )
+
+
+def _print_tm_simp_card(res: TMSimpResult, spec_name: str, material_name: str) -> None:
+    print_card(
+        tag="DONE",
+        title=f"thermomechanical simp ({spec_name})",
+        tldr=(
+            f"{res.volume_fraction * 100:.1f}% kept, T_max={res.final_max_temp_c:.2f} C, "
+            f"SF {res.safety_factor:.2f}x ({res.total_iters} iters in {res.runtime_s:.2f}s)"
+        ),
+        fields=[
+            ("material", material_name),
+            ("vol frac", f"{res.volume_fraction * 100:.2f}%"),
+            ("greyness", f"{res.greyness_mnd_pct:.2f}%  (gate <= 5.0%)"),
+            ("struct c", f"{res.initial_struct_comp:.2f} -> {res.final_struct_comp:.2f} N*mm"),
+            ("therm c", f"{res.initial_therm_comp:.2f} -> {res.final_therm_comp:.2f} W*K"),
+            ("temp", f"{res.final_max_temp_c:.2f} C (sink {res.sink_temp_c:.1f} C, R_th={res.thermal_resistance_k_per_w:.3f} K/W)"),
+            ("peak vM", f"{res.max_solid_vm_mpa:.2f} MPa global / {res.interior_peak_vm_mpa:.2f} MPa interior (SF {res.safety_factor:.2f}x)"),
+            ("iters", f"{res.total_iters} ({res.runtime_s:.2f}s)"),
+        ],
+    )
+
+
+def _print_tm_verify_card(ver: TMVerifyReport, spec_name: str) -> None:
+    print_card(
+        tag="PASS",
+        title=f"solid-only thermomechanical verify ({spec_name})",
+        tldr=f"CalculiX on {ver.n_solid_elems} pure-solid elems: temp_gap={ver.temp_gap_pct:.2f}%, disp_gap={ver.disp_gap_pct:.2f}%",
+        fields=[
+            ("temp max", f"{ver.heph_max_temp_c:.3f} C vs {ver.ccx_max_temp_c:.3f} C ccx ({ver.temp_gap_pct:.2f}% gap)"),
+            ("tip disp", f"{ver.heph_tip_disp_mm:.5f} mm vs {ver.ccx_tip_disp_mm:.5f} mm ccx ({ver.disp_gap_pct:.2f}% gap)"),
+            ("ccx  vM", f"{ver.ccx_max_vm_mpa:.2f} MPa  (SF {ver.ccx_safety_factor:.2f}x)"),
+        ],
+    )
+
+
 def _print_stl_card(audit: STLAudit, spec_name: str) -> None:
     print_card(
         tag="DONE",
@@ -324,6 +392,12 @@ def _cmd_validate(args: argparse.Namespace) -> int:
             emit_json({"physics": "thermal", "gate": asdict(report)})
         else:
             _print_thermal_gate_card(report, spec.name)
+    elif spec.physics == "thermomechanical":
+        report = run_tm_validation_gate(spec)
+        if args.json:
+            emit_json({"physics": "thermomechanical", "gate": asdict(report)})
+        else:
+            _print_tm_gate_card(report, spec.name)
     else:
         report = run_validation_gate(spec)
         if args.json:
@@ -344,6 +418,12 @@ def _cmd_run(args: argparse.Namespace) -> int:
             _print_thermal_gate_card(gate_report, spec.name)
         simp_res = run_thermal_simp(spec)
         ver_report = None if args.skip_verify else verify_thermal_with_calculix(spec, grid, simp_res)
+    elif spec.physics == "thermomechanical":
+        gate_report = None if args.skip_gate else run_tm_validation_gate(spec)
+        if gate_report is not None and not args.json:
+            _print_tm_gate_card(gate_report, spec.name)
+        simp_res = run_tm_simp(spec)
+        ver_report = None if args.skip_verify else verify_tm_with_calculix(spec, grid, simp_res)
     else:
         gate_report = None if args.skip_gate else run_validation_gate(spec)
         if gate_report is not None and not args.json:
@@ -375,11 +455,51 @@ def _cmd_run(args: argparse.Namespace) -> int:
             _print_thermal_simp_card(simp_res, spec.name, spec.material.name)
             if ver_report is not None:
                 _print_thermal_verify_card(ver_report, spec.name)
+        elif spec.physics == "thermomechanical":
+            _print_tm_simp_card(simp_res, spec.name, spec.material.name)
+            if ver_report is not None:
+                _print_tm_verify_card(ver_report, spec.name)
         else:
             _print_simp_card(simp_res, spec.name, spec.material.name)
             if ver_report is not None:
                 _print_verify_card(ver_report, spec.name)
         _print_stl_card(stl_audit, spec.name)
+    return 0
+
+
+def _cmd_sweep(args: argparse.Namespace) -> int:
+    vfs = [float(x.strip()) for x in args.vf.split(",") if x.strip()] if args.vf else None
+    mats = [x.strip() for x in args.materials.split(",") if x.strip()] if args.materials else None
+    res = api.run_sweep(
+        args.spec,
+        volume_fractions=vfs,
+        materials=mats,
+        out_dir=args.out_dir,
+        workers=args.workers,
+        skip_gate=not args.with_gate,
+        skip_verify=not args.with_verify,
+    )
+    if args.json:
+        emit_json(res)
+        return 0
+
+    fields = []
+    for v in res["variants"]:
+        star = "*PARETO*" if v["pareto"] else "        "
+        fields.append(
+            (
+                f"{v['material']:9s}",
+                f"vf={v['volume_fraction']:.2f}  mass={v['mass_g']:7.2f}g  "
+                f"{v['metric_name']}={v['metric_value']:8.3f}  {star}  {v['stl_path']}",
+            )
+        )
+    fields.append(("summary", res["summary_path"]))
+    print_card(
+        tag="DONE",
+        title=f"pareto sweep ({res['spec']}, {res['physics']})",
+        tldr=f"{res['n_variants']} variants ({res['n_pareto']} Pareto optimal) in {res['wall_time_s']:.2f}s ({res['workers']} workers)",
+        fields=fields,
+    )
     return 0
 
 
@@ -451,6 +571,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     p_run.set_defaults(func=_cmd_run)
 
+    p_swp = sub.add_parser("sweep", help="parallel Pareto trade study across materials & volume fractions")
+    p_swp.add_argument("spec", help="base TOML spec path")
+    p_swp.add_argument("--vf", help="comma-separated volume fractions (e.g. 0.25,0.35,0.45)")
+    p_swp.add_argument("--materials", help="comma-separated materials (e.g. Al6061-T6,Ti6Al4V)")
+    p_swp.add_argument("--out-dir", help="directory for variant specs, STLs, and sweep_summary.json")
+    p_swp.add_argument("--workers", type=int, help="parallel worker processes")
+    p_swp.add_argument("--with-gate", action="store_true", help="also run pre-gate on every variant")
+    p_swp.add_argument("--with-verify", action="store_true", help="also run solid ccx verify on every variant")
+    p_swp.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    p_swp.set_defaults(func=_cmd_sweep)
+
     p_aud = sub.add_parser("audit", help="audit any binary STL file for leaks and winding")
     p_aud.add_argument("stl", help="path to binary .stl file")
     p_aud.add_argument("--json", action="store_true", help="emit machine-readable JSON")
@@ -479,6 +610,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         ThermalValidationGateError,
         ThermalOptimizationError,
         ThermalVerifyError,
+        TMValidationGateError,
+        TMOptimizationError,
+        TMVerifyError,
         MeshAuditError,
         ValueError,
     ) as exc:

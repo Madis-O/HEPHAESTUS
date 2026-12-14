@@ -1,0 +1,55 @@
+# hot-bracket-tm — coupled steady-state thermo-mechanical Ti6Al4V bracket.
+# simultaneous mechanical shear (-1500 N) + 40 W thruster heat load rejecting into a 25 C cold bulkhead.
+
+[meta]
+name = "hot-bracket-tm"
+physics = "thermomechanical"
+
+[design_space]
+length_mm = 64.0
+height_mm = 32.0
+width_mm = 16.0
+voxel_mm = 4.0
+
+[material]
+name = "Ti6Al4V"
+E_mpa = 113800.0
+nu = 0.34
+yield_mpa = 880.0
+k_w_per_m_k = 6.7
+alpha_cte = 8.6e-6
+
+[boundary]
+fixed_face = "x_min"
+sink_temp_c = 25.0
+
+[[loads]]
+name = "thruster_shear"
+face = "x_max"
+region = "full_face"
+force_n = [0.0, -1500.0, 0.0]
+
+[[heat_loads]]
+name = "thruster_plume_heat"
+kind = "surface"
+face = "x_max"
+region = "full_face"
+power_w = 10.0
+
+[optimize]
+optimizer = "mma"
+volume_fraction = 0.40
+min_thickness_mm = 8.0
+thermal_weight = 0.5
+k_min_ratio = 1e-4
+penalty_schedule = [1.0, 2.0, 3.0]
+beta_schedule = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0]
+max_iters_per_stage = 30
+move_limit = 0.2
+tol = 0.01
+symmetry = ["z"]
+
+[export]
+stl_path = "out/hot_bracket_tm.stl"
+max_volume_drift_pct = 2.0
+smooth_iters = 6

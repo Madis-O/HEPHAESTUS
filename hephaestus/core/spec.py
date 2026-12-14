@@ -14,7 +14,7 @@ VALID_AXES = frozenset({"x", "y", "z"})
 VALID_BUILD_DIRS = frozenset({"+x", "-x", "+y", "-y", "+z", "-z"})
 VALID_OPTIMIZERS = frozenset({"auto", "oc", "mma"})
 VALID_OBJECTIVES = frozenset({"min_compliance", "min_mass", "min_stress"})
-VALID_PHYSICS = frozenset({"structural", "thermal"})
+VALID_PHYSICS = frozenset({"structural", "thermal", "thermomechanical"})
 VALID_HEAT_KINDS = frozenset({"surface", "volumetric"})
 
 
@@ -41,6 +41,7 @@ class Material:
     nu: float
     yield_mpa: float
     k_w_per_m_k: float | None = None
+    alpha_cte: float | None = None
 
 
 @dataclass(frozen=True)
@@ -105,6 +106,7 @@ class OptimizeConfig:
     stress_q_relax: float = 0.5
     reinforce_max_rounds: int = 0
     k_min_ratio: float = 1e-4
+    thermal_weight: float = 0.5
 
     @property
     def allowable_stress_mpa(self) -> float | None:
@@ -277,13 +279,17 @@ def load_spec(path: str | Path) -> Spec:
     if not mat_name:
         raise SpecError("material.name must be a non-empty string")
     k_cond: float | None = None
-    if "k_w_per_m_k" in mat_raw or physics == "thermal":
+    if "k_w_per_m_k" in mat_raw or physics in ("thermal", "thermomechanical"):
         k_cond = _pos_float(mat_raw.get("k_w_per_m_k"), "material.k_w_per_m_k")
-    if physics == "structural" or "E_mpa" in mat_raw:
+    alpha_cte: float | None = None
+    if "alpha_cte" in mat_raw or physics == "thermomechanical":
+        alpha_cte = _pos_float(mat_raw.get("alpha_cte"), "material.alpha_cte")
+    need_mech = physics in ("structural", "thermomechanical")
+    if need_mech or "E_mpa" in mat_raw:
         E_mpa = _pos_float(mat_raw.get("E_mpa"), "material.E_mpa")
     else:
         E_mpa = 0.0
-    if physics == "structural" or "nu" in mat_raw:
+    if need_mech or "nu" in mat_raw:
         nu_raw = mat_raw.get("nu")
         if isinstance(nu_raw, bool) or not isinstance(nu_raw, (int, float)):
             raise SpecError(f"material.nu must be a number, got {nu_raw!r}")
@@ -292,11 +298,18 @@ def load_spec(path: str | Path) -> Spec:
             raise SpecError(f"material.nu must be in [0.0, 0.5), got {nu!r}")
     else:
         nu = 0.3
-    if physics == "structural" or "yield_mpa" in mat_raw:
+    if need_mech or "yield_mpa" in mat_raw:
         yield_mpa = _pos_float(mat_raw.get("yield_mpa"), "material.yield_mpa")
     else:
         yield_mpa = 0.0
-    material = Material(name=mat_name, E_mpa=E_mpa, nu=nu, yield_mpa=yield_mpa, k_w_per_m_k=k_cond)
+    material = Material(
+        name=mat_name,
+        E_mpa=E_mpa,
+        nu=nu,
+        yield_mpa=yield_mpa,
+        k_w_per_m_k=k_cond,
+        alpha_cte=alpha_cte,
+    )
 
     bnd_raw = _require_section(raw, "boundary")
     fixed_face = str(bnd_raw.get("fixed_face", "")).strip()
@@ -324,7 +337,7 @@ def load_spec(path: str | Path) -> Spec:
 
     loads: list[LoadCase] = []
     loads_raw = raw.get("loads")
-    if physics == "structural":
+    if physics in ("structural", "thermomechanical"):
         if not isinstance(loads_raw, list) or not loads_raw:
             raise SpecError("spec must define at least one [[loads]] entry")
     if isinstance(loads_raw, list):
@@ -375,9 +388,9 @@ def load_spec(path: str | Path) -> Spec:
 
     heat_loads: list[HeatLoad] = []
     hl_raw = raw.get("heat_loads")
-    if physics == "thermal":
+    if physics in ("thermal", "thermomechanical"):
         if not isinstance(hl_raw, list) or not hl_raw:
-            raise SpecError("thermal spec must define at least one [[heat_loads]] entry")
+            raise SpecError(f"{physics} spec must define at least one [[heat_loads]] entry")
     if isinstance(hl_raw, list):
         for i, item in enumerate(hl_raw):
             if not isinstance(item, dict):
@@ -515,7 +528,11 @@ def load_spec(path: str | Path) -> Spec:
             f"optimize.optimizer must be one of {sorted(VALID_OPTIMIZERS)}, got {opt_mode_raw!r}"
         )
     if opt_mode_raw == "auto":
-        opt_mode = "mma" if (max_stress is not None or objective in ("min_mass", "min_stress")) else "oc"
+        opt_mode = (
+            "mma"
+            if (max_stress is not None or objective in ("min_mass", "min_stress") or physics == "thermomechanical")
+            else "oc"
+        )
     else:
         opt_mode = opt_mode_raw
     if opt_mode == "oc" and (max_stress is not None or objective in ("min_mass", "min_stress")):
@@ -530,6 +547,12 @@ def load_spec(path: str | Path) -> Spec:
     k_min_ratio = _pos_float(opt_raw.get("k_min_ratio", 1e-4), "optimize.k_min_ratio")
     if k_min_ratio >= 0.1:
         raise SpecError(f"optimize.k_min_ratio must be < 0.1, got {k_min_ratio}")
+    tw_raw = opt_raw.get("thermal_weight", 0.5)
+    if isinstance(tw_raw, bool) or not isinstance(tw_raw, (int, float)):
+        raise SpecError(f"optimize.thermal_weight must be a number, got {tw_raw!r}")
+    thermal_weight = float(tw_raw)
+    if not math.isfinite(thermal_weight) or thermal_weight < 0.0 or thermal_weight > 1.0:
+        raise SpecError(f"optimize.thermal_weight must be in [0.0, 1.0], got {tw_raw!r}")
 
     optimize = OptimizeConfig(
         volume_fraction=vf,
@@ -549,6 +572,7 @@ def load_spec(path: str | Path) -> Spec:
         stress_q_relax=q_relax,
         reinforce_max_rounds=reinforce_rounds,
         k_min_ratio=k_min_ratio,
+        thermal_weight=thermal_weight,
     )
 
     exp_raw = _require_section(raw, "export")
