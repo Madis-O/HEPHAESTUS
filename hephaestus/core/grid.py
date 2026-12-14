@@ -143,11 +143,46 @@ class VoxelGrid:
                 raise ValueError(
                     f"no nodes selected for boundary face={boundary.fixed_face!r} inside box"
                 )
+        if boundary.ring_center_mm is not None and boundary.ring_r_mm is not None:
+            r = self._radial_mm(self.node_coords[nodes], boundary.ring_center_mm, boundary.ring_axis)
+            r_in, r_out = boundary.ring_r_mm
+            nodes = nodes[(r >= r_in - 1e-6) & (r <= r_out + 1e-6)]
+            if len(nodes) == 0:
+                raise ValueError(f"bolt ring on {boundary.fixed_face!r} caught zero nodes, ring too thin for the voxels?")
         return nodes
+
+    @staticmethod
+    def _radial_mm(coords: np.ndarray, center, axis: str) -> np.ndarray:
+        """distance from the axis line through center"""
+        d = coords - np.asarray(center, dtype=np.float64)
+        d[:, "xyz".index(axis)] = 0.0
+        return np.linalg.norm(d, axis=1)
+
+    def bore_nodes(self, lc) -> np.ndarray:
+        """nodes on a pin bore surface (radius .. radius + 0.75 voxel), only inside spans_mm along the axis if given.
+        outside-only so every node touches the seat ring, a node floating in the hole would take the load alone"""
+        coords = self.node_coords
+        r = self._radial_mm(coords, lc.center_mm, lc.axis)
+        h = min(self.dx, self.dy, self.dz)
+        keep = (r >= lc.radius_mm - 1e-6) & (r <= lc.radius_mm + 0.75 * h)
+        if lc.spans_mm:
+            a = coords[:, "xyz".index(lc.axis)]
+            keep &= np.any([(a >= lo - 1e-6) & (a <= hi + 1e-6) for lo, hi in lc.spans_mm], axis=0)
+        nodes = np.flatnonzero(keep)
+        if len(nodes) == 0:
+            raise ValueError(f"bore load {lc.name!r} caught zero nodes, check center/radius/spans")
+        return nodes
+
+    def load_nodes(self, lc) -> tuple[np.ndarray, np.ndarray]:
+        """(node_ids, weights) for any load case, face regions and bores. one door so nobody forgets bores"""
+        if lc.region == "bore":
+            nodes = self.bore_nodes(lc)
+            return nodes, np.full(len(nodes), 1.0 / len(nodes))
+        return self.region_nodes_and_weights(lc.face, lc.region, lc.box_min_mm, lc.box_max_mm)
 
     def boundary_elements(self, boundary: Boundary) -> np.ndarray:
         """return 0-based element IDs anchored to the clamped boundary nodes."""
-        if boundary.box_min_mm is None:
+        if boundary.box_min_mm is None and boundary.ring_center_mm is None:
             return self.face_elements(boundary.fixed_face)
         bnodes = self.boundary_nodes(boundary)
         # require an element face (4 nodes) inside the clamped patch on fixed_face
@@ -227,7 +262,7 @@ class VoxelGrid:
             ctr = np.asarray(prim.center_mm, dtype=np.float64)
             d_axial = np.abs(c[:, ax] - ctr[ax])
             d_rad2 = (c[:, other[0]] - ctr[other[0]]) ** 2 + (c[:, other[1]] - ctr[other[1]]) ** 2
-            return (d_axial <= 0.5 * prim.length_mm) & (d_rad2 <= prim.radius_mm**2)
+            return (d_axial <= 0.5 * prim.length_mm) & (d_rad2 <= prim.radius_mm**2) & (d_rad2 >= prim.inner_radius_mm**2)
         if prim.shape == "stl":
             from hephaestus.core.voxelize import voxelize_stl_to_grid
 

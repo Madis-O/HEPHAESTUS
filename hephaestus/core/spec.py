@@ -9,7 +9,7 @@ from pathlib import Path
 import tomllib
 
 VALID_FACES = frozenset({"x_min", "x_max", "y_min", "y_max", "z_min", "z_max"})
-VALID_LOAD_REGIONS = frozenset({"full_face", "bottom_edge", "mid_line"})
+VALID_LOAD_REGIONS = frozenset({"full_face", "bottom_edge", "mid_line", "bore"})
 VALID_AXES = frozenset({"x", "y", "z"})
 VALID_BUILD_DIRS = frozenset({"+x", "-x", "+y", "-y", "+z", "-z"})
 VALID_OPTIMIZERS = frozenset({"auto", "oc", "mma"})
@@ -50,6 +50,9 @@ class Boundary:
     box_min_mm: tuple[float, float, float] | None = None
     box_max_mm: tuple[float, float, float] | None = None
     sink_temp_c: float = 25.0
+    ring_center_mm: tuple[float, float, float] | None = None  # bolt ring: only clamp face nodes in r_in..r_out
+    ring_axis: str = "z"
+    ring_r_mm: tuple[float, float] | None = None
 
 
 @dataclass(frozen=True)
@@ -61,6 +64,12 @@ class LoadCase:
     weight: float = 1.0
     box_min_mm: tuple[float, float, float] | None = None
     box_max_mm: tuple[float, float, float] | None = None
+    # region = "bore": force + moment smeared over the bore surface like a rigid pin would
+    center_mm: tuple[float, float, float] | None = None
+    axis: str = "z"
+    radius_mm: float = 0.0
+    spans_mm: tuple[tuple[float, float], ...] = ()  # axial stretches that get load (cheeks), empty = all
+    moment_nm: tuple[float, float, float] = (0.0, 0.0, 0.0)
 
 
 @dataclass(frozen=True)
@@ -85,6 +94,7 @@ class RegionPrimitive:
     radius_mm: float = 0.0
     length_mm: float = 0.0
     stl_path: Path | None = None
+    inner_radius_mm: float = 0.0  # >0 makes a cylinder a ring (bearing seat, bolt flange)
 
 
 @dataclass(frozen=True)
@@ -105,6 +115,8 @@ class OptimizeConfig:
     stress_p_norm: float = 8.0
     stress_q_relax: float = 0.5
     reinforce_max_rounds: int = 0
+    normalize_loads: bool = False  # divide each load case by its own solid compliance
+    robust_eta: tuple[float, float, float] | None = None  # (eroded, intermediate, dilated) thresholds, e.g. 0.65/0.5/0.35
     k_min_ratio: float = 1e-4
     thermal_weight: float = 0.5
 
@@ -118,6 +130,7 @@ class ExportConfig:
     stl_path: Path
     max_volume_drift_pct: float
     smooth_iters: int = 0
+    upsample: int = 1  # >1 = zoom + blur density before marching cubes, round skin instead of voxel stairs
 
 
 @dataclass(frozen=True)
@@ -189,6 +202,9 @@ def _parse_regions(raw: dict, key: str, spec_dir: Path) -> tuple[RegionPrimitive
                 raise SpecError(f"{key}[{i}].axis must be 'x', 'y', or 'z', got {axis!r}")
             radius = _pos_float(item.get("radius_mm"), f"{key}[{i}].radius_mm")
             length = _pos_float(item.get("length_mm"), f"{key}[{i}].length_mm")
+            r_in = item.get("inner_radius_mm", 0.0)
+            if isinstance(r_in, bool) or not isinstance(r_in, (int, float)) or not 0.0 <= r_in < radius:
+                raise SpecError(f"{key}[{i}].inner_radius_mm must be >= 0 and < radius_mm, got {r_in!r}")
             out.append(
                 RegionPrimitive(
                     name=rname,
@@ -197,6 +213,7 @@ def _parse_regions(raw: dict, key: str, spec_dir: Path) -> tuple[RegionPrimitive
                     axis=axis,
                     radius_mm=radius,
                     length_mm=length,
+                    inner_radius_mm=float(r_in),
                 )
             )
         elif shape == "stl":
@@ -331,8 +348,21 @@ def load_spec(path: str | Path) -> Spec:
     sink_temp_c = float(sink_temp_raw)
     if not math.isfinite(sink_temp_c):
         raise SpecError(f"boundary.sink_temp_c must be finite, got {sink_temp_raw!r}")
+    ring_c = _vec3(bnd_raw["ring_center_mm"], "boundary.ring_center_mm") if "ring_center_mm" in bnd_raw else None
+    ring_r = None
+    ring_axis = str(bnd_raw.get("ring_axis", "z")).strip()
+    if ring_c is not None:
+        if ring_axis not in VALID_AXES:
+            raise SpecError(f"boundary.ring_axis must be x, y or z, got {ring_axis!r}")
+        rr = bnd_raw.get("ring_r_mm")
+        if not isinstance(rr, list) or len(rr) != 2 or not (0.0 <= float(rr[0]) < float(rr[1])):
+            raise SpecError(f"boundary.ring_r_mm must be [r_in, r_out] with 0 <= r_in < r_out, got {rr!r}")
+        ring_r = (float(rr[0]), float(rr[1]))
+    elif "ring_r_mm" in bnd_raw:
+        raise SpecError("boundary.ring_r_mm needs boundary.ring_center_mm")
     boundary = Boundary(
-        fixed_face=fixed_face, box_min_mm=bnd_bmin, box_max_mm=bnd_bmax, sink_temp_c=sink_temp_c
+        fixed_face=fixed_face, box_min_mm=bnd_bmin, box_max_mm=bnd_bmax, sink_temp_c=sink_temp_c,
+        ring_center_mm=ring_c, ring_axis=ring_axis, ring_r_mm=ring_r,
     )
 
     loads: list[LoadCase] = []
@@ -345,14 +375,16 @@ def load_spec(path: str | Path) -> Spec:
             if not isinstance(item, dict):
                 raise SpecError(f"loads[{i}] must be a table")
             lname = str(item.get("name", f"load_{i}")).strip() or f"load_{i}"
+            region = str(item.get("region", "full_face")).strip()
             face = str(item.get("face", "")).strip()
-            if face not in VALID_FACES:
+            if region == "bore":
+                face = ""  # bore loads sit on a pin hole, not a box face
+            elif face not in VALID_FACES:
                 raise SpecError(f"loads[{i}].face must be one of {sorted(VALID_FACES)}, got {face!r}")
             if face == fixed_face:
                 raise SpecError(
                     f"loads[{i}].face ({face}) is the clamped face — force would vanish into the wall"
                 )
-            region = str(item.get("region", "full_face")).strip()
             if region not in VALID_LOAD_REGIONS:
                 raise SpecError(
                     f"loads[{i}].region must be one of {sorted(VALID_LOAD_REGIONS)}, got {region!r}"
@@ -374,6 +406,21 @@ def load_spec(path: str | Path) -> Spec:
                 for a, lo, hi in zip(("x", "y", "z"), lc_bmin, lc_bmax):
                     if lo > hi:
                         raise SpecError(f"loads[{i}].box_min_mm.{a} ({lo}) must be <= box_max_mm.{a} ({hi})")
+            bore = {}
+            if region == "bore":
+                bore["center_mm"] = _vec3(item.get("center_mm"), f"loads[{i}].center_mm")
+                bore["axis"] = str(item.get("axis", "")).strip()
+                if bore["axis"] not in VALID_AXES:
+                    raise SpecError(f"loads[{i}].axis must be x, y or z for a bore load, got {bore['axis']!r}")
+                bore["radius_mm"] = _pos_float(item.get("radius_mm"), f"loads[{i}].radius_mm")
+                spans = item.get("spans_mm", [])
+                if not isinstance(spans, list) or any(
+                    not isinstance(s, list) or len(s) != 2 or float(s[0]) >= float(s[1]) for s in spans
+                ):
+                    raise SpecError(f"loads[{i}].spans_mm must be a list of [lo, hi] pairs with lo < hi")
+                bore["spans_mm"] = tuple((float(s[0]), float(s[1])) for s in spans)
+                if "moment_nm" in item:
+                    bore["moment_nm"] = _vec3(item["moment_nm"], f"loads[{i}].moment_nm")
             loads.append(
                 LoadCase(
                     name=lname,
@@ -383,6 +430,7 @@ def load_spec(path: str | Path) -> Spec:
                     weight=weight,
                     box_min_mm=lc_bmin,
                     box_max_mm=lc_bmax,
+                    **bore,
                 )
             )
 
@@ -512,6 +560,18 @@ def load_spec(path: str | Path) -> Spec:
             "optimize.objective='min_mass' requires optimize.max_stress_mpa or optimize.target_safety_factor"
         )
 
+    normalize_loads = opt_raw.get("normalize_loads", False)
+    if not isinstance(normalize_loads, bool):
+        raise SpecError(f"optimize.normalize_loads must be true/false, got {normalize_loads!r}")
+    robust_eta = None
+    if "robust_eta" in opt_raw:
+        re_raw = opt_raw["robust_eta"]
+        if not isinstance(re_raw, list) or len(re_raw) != 3 or any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in re_raw):
+            raise SpecError(f"optimize.robust_eta must be [eroded, intermediate, dilated], got {re_raw!r}")
+        e_e, e_i, e_d = (float(v) for v in re_raw)
+        if not (0.0 < e_d < e_i < e_e < 1.0):
+            raise SpecError(f"optimize.robust_eta needs 0 < dilated < intermediate < eroded < 1, got {re_raw!r}")
+        robust_eta = (e_e, e_i, e_d)
     reinforce_rounds = opt_raw.get("reinforce_max_rounds", 0)
     if isinstance(reinforce_rounds, bool) or not isinstance(reinforce_rounds, int) or reinforce_rounds < 0:
         raise SpecError(
@@ -571,6 +631,8 @@ def load_spec(path: str | Path) -> Spec:
         stress_p_norm=p_norm,
         stress_q_relax=q_relax,
         reinforce_max_rounds=reinforce_rounds,
+        normalize_loads=normalize_loads,
+        robust_eta=robust_eta,
         k_min_ratio=k_min_ratio,
         thermal_weight=thermal_weight,
     )
@@ -585,7 +647,12 @@ def load_spec(path: str | Path) -> Spec:
     smooth_iters = exp_raw.get("smooth_iters", 0)
     if isinstance(smooth_iters, bool) or not isinstance(smooth_iters, int) or smooth_iters < 0:
         raise SpecError(f"export.smooth_iters must be int >= 0, got {smooth_iters!r}")
-    export = ExportConfig(stl_path=Path(stl_str), max_volume_drift_pct=max_drift, smooth_iters=smooth_iters)
+    upsample = exp_raw.get("upsample", 1)
+    if isinstance(upsample, bool) or not isinstance(upsample, int) or not 1 <= upsample <= 4:
+        raise SpecError(f"export.upsample must be int 1..4, got {upsample!r}")
+    export = ExportConfig(
+        stl_path=Path(stl_str), max_volume_drift_pct=max_drift, smooth_iters=smooth_iters, upsample=upsample
+    )
 
     keep_in = _parse_regions(raw, "keep_in", p.parent)
     keep_out = _parse_regions(raw, "keep_out", p.parent)

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import sys
 import time
 
 import numpy as np
@@ -65,11 +66,29 @@ def fixed_dofs_for_boundary(grid: VoxelGrid, boundary: Boundary) -> np.ndarray:
     return fixed_dofs_for_nodes(grid.boundary_nodes(boundary))
 
 
-def _single_load_vector(grid: VoxelGrid, lc: LoadCase) -> np.ndarray:
+def _bore_load_vector(grid: VoxelGrid, lc: LoadCase) -> np.ndarray:
+    """force + moment on a pin bore, smeared like a rigid hub (same as MCFD fem3d.ring_load).
+    moment_nm is N*m, coords are mm, so x1000 to get N*mm."""
+    nodes = grid.bore_nodes(lc)
+    xyz = grid.node_coords[nodes]
+    c = xyz.mean(axis=0)
+    r = xyz - c  # around the node centroid so the twist part adds no net force
+    F = np.asarray(lc.force_n, dtype=np.float64)
+    M = 1000.0 * np.asarray(lc.moment_nm, dtype=np.float64) + np.cross(np.asarray(lc.center_mm) - c, F)
+    inertia = (r**2).sum() * np.eye(3) - r.T @ r
+    w = np.linalg.solve(inertia, M)
+    fn = F / len(nodes) + np.cross(w, r)
     f = np.zeros(grid.n_dof, dtype=np.float64)
-    nodes, weights = grid.region_nodes_and_weights(
-        lc.face, lc.region, lc.box_min_mm, lc.box_max_mm
-    )
+    for d in range(3):
+        f[3 * nodes + d] = fn[:, d]
+    return f
+
+
+def _single_load_vector(grid: VoxelGrid, lc: LoadCase) -> np.ndarray:
+    if lc.region == "bore":
+        return _bore_load_vector(grid, lc)
+    f = np.zeros(grid.n_dof, dtype=np.float64)
+    nodes, weights = grid.load_nodes(lc)
     fx, fy, fz = lc.force_n
     f[3 * nodes + 0] = weights * fx
     f[3 * nodes + 1] = weights * fy
@@ -122,6 +141,8 @@ class FEASolver:
         self._rbm = _rigid_body_modes(grid.node_coords)
         self._mgcg_cache: dict[bytes, MGCGSolver] = {}
         self._direct_cache: tuple[np.ndarray, bytes, object] | None = None
+        self.mgcg_fallbacks = 0
+        self._fallback_warned: set[str] = set()
 
         # prebuild global COO row/col indices for every 24x24 entry of every element
         dofs = grid.elem_dofs  # (n_elem, 24)
@@ -230,7 +251,16 @@ class FEASolver:
                     return mg_results
             if solver == "mgcg":
                 raise SolverError("matrix-free MGCG unsupported or failed to converge on this grid")
-            # transparent fallback if auto-selected MGCG ran into an uncoarsenable/extreme grid
+            # fallback to amg, but say so. this ate most of the thigh runtime while nobody knew
+            reason = (
+                "didn't converge in 250 PCG its"
+                if mg.supported
+                else "unsupported here (needs a lib, a full-face clamp and a grid that halves)"
+            )
+            self.mgcg_fallbacks += 1
+            if reason not in self._fallback_warned:
+                self._fallback_warned.add(reason)
+                print(f"[fea] WARNING mgcg {reason} -> falling back to amg (slow)", file=sys.stderr, flush=True)
             mode = "amg"
 
         K = self.assemble(E_elem)

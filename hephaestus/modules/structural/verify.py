@@ -56,9 +56,7 @@ def verify_optimized_with_calculix(
     total_ccx_s = 0.0
 
     for (lc, fk), h_res in zip(load_pairs, heph_results):
-        tip_nodes, _ = grid.region_nodes_and_weights(
-            lc.face, lc.region, lc.box_min_mm, lc.box_max_mm
-        )
+        tip_nodes, _ = grid.load_nodes(lc)
         ccx_sub = run_ccx_subset(
             grid=grid,
             active_elem_mask=solid_mask,

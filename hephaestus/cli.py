@@ -437,6 +437,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         stl_path=spec.export.stl_path,
         max_volume_drift_pct=spec.export.max_volume_drift_pct,
         smooth_iters=spec.export.smooth_iters,
+        upsample=spec.export.upsample,
     )
 
     if args.json:

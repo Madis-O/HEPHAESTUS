@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
-from scipy import sparse
+from scipy import ndimage, sparse
 from skimage import measure
 
 from hephaestus.core.grid import VoxelGrid
@@ -117,13 +117,13 @@ def audit_mesh_watertight(
 
 
 def _marching_cubes_volume(
-    padded: np.ndarray, level: float, spacing: tuple[float, float, float]
+    padded: np.ndarray, level: float, spacing: tuple[float, float, float], shift: np.ndarray | None = None
 ) -> tuple[np.ndarray, np.ndarray, float]:
     verts, faces, _, _ = measure.marching_cubes(
         padded, level=float(level), spacing=spacing, method="lewiner"
     )
     # zero-padding adds 1 voxel on the negative side; shift by -0.5*h so [0, L]x[0, H]x[0, B] lines up
-    verts = verts - 0.5 * np.array(spacing, dtype=np.float64)
+    verts = verts + (-0.5 * np.array(spacing, dtype=np.float64) if shift is None else shift)
     faces = np.asarray(faces, dtype=np.int64)
 
     vol, _ = _signed_volume_and_areas(verts, faces)
@@ -134,24 +134,33 @@ def _marching_cubes_volume(
 
 
 def extract_watertight_mesh(
-    rho_phys: np.ndarray, grid: VoxelGrid
+    rho_phys: np.ndarray, grid: VoxelGrid, upsample: int = 1
 ) -> tuple[np.ndarray, np.ndarray, float, float]:
     """extract closed manifold surface via zero-padded Lewiner MC, bisecting level for volume match."""
     vol_3d = np.reshape(rho_phys, (grid.nx, grid.ny, grid.nz), order="F")
     # 1-voxel zero halo seals clamp/load faces that touch the outer domain box
     padded = np.pad(vol_3d, pad_width=1, mode="constant", constant_values=0.0)
-    spacing = (grid.dx, grid.dy, grid.dz)
+    h = np.array((grid.dx, grid.dy, grid.dz), dtype=np.float64)
+    spacing = tuple(h)
+    shift = None
+    if upsample > 1:
+        # same trick as MCFD gen/mesh.py: upsample, blur ~1 fine cell, voxel stairs turn into round skin.
+        # fine sample k sits at padded index (k+0.5)/up - 0.5, so in mm that's k*h/up + (0.5/up - 1)*h
+        padded = ndimage.zoom(padded, upsample, order=1, grid_mode=True, mode="nearest")
+        padded = ndimage.gaussian_filter(padded, 0.6 * upsample)
+        spacing = tuple(h / upsample)
+        shift = (0.5 / upsample - 1.0) * h
     target_vol = float(np.sum(rho_phys) * grid.elem_volume)
 
     lo, hi = 0.05, 0.95
     best_tau = 0.5
-    best_verts, best_faces, best_vol = _marching_cubes_volume(padded, best_tau, spacing)
+    best_verts, best_faces, best_vol = _marching_cubes_volume(padded, best_tau, spacing, shift)
     best_err = abs(best_vol - target_vol)
 
     for _ in range(14):
         mid = 0.5 * (lo + hi)
         try:
-            verts, faces, vol = _marching_cubes_volume(padded, mid, spacing)
+            verts, faces, vol = _marching_cubes_volume(padded, mid, spacing, shift)
         except (ValueError, RuntimeError):
             hi = mid
             continue
@@ -313,9 +322,10 @@ def export_watertight_stl(
     stl_path: str | Path,
     max_volume_drift_pct: float = 2.0,
     smooth_iters: int = 0,
+    upsample: int = 1,
 ) -> STLAudit:
     """extract, optionally smooth, strictly audit, and write binary STL — refuses bad geometry."""
-    verts, faces, tau, target_vol = extract_watertight_mesh(rho_phys, grid)
+    verts, faces, tau, target_vol = extract_watertight_mesh(rho_phys, grid, upsample)
     if smooth_iters > 0:
         verts = taubin_smooth_mesh(
             verts, faces, grid, iters=smooth_iters, target_volume_mm3=target_vol

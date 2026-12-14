@@ -384,6 +384,7 @@ def run_spec(
         stl_path=spec.export.stl_path,
         max_volume_drift_pct=spec.export.max_volume_drift_pct,
         smooth_iters=spec.export.smooth_iters,
+        upsample=spec.export.upsample,
     )
     stl_dict = asdict(stl_audit)
     stl_dict["stl_path"] = str(stl_audit.stl_path)

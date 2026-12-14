@@ -98,6 +98,11 @@ def _beam_refinement_check(E_mpa: float) -> list[tuple[str, float]]:
 
 def run_validation_gate(spec: Spec) -> GateReport:
     """run the full CalculiX C3D8 + beam-theory validation gate; raises ValidationGateError on miss."""
+    # beam theory only means something for a face-clamped, face-loaded cantilever. say so, don't fake it
+    if spec.boundary.ring_center_mm is not None or any(lc.region == "bore" for lc in spec.loads):
+        raise ValidationGateError(
+            "gate is a cantilever beam check, it can't judge ring clamps or bore loads. run with --skip-gate"
+        )
     ds = spec.design_space
     grid = VoxelGrid(ds.nx, ds.ny, ds.nz, ds.voxel_mm)
     solver = FEASolver(grid, spec.material.nu)
