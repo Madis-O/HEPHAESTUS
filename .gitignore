@@ -29,3 +29,7 @@ _build/
 # generated geometry outputs
 out/
 *.stl
+
+# Reference material (CLOSED)
+ORGANIC.md
+organic-ref.png
