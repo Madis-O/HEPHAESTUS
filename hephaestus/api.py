@@ -24,8 +24,9 @@ from hephaestus.modules.structural.calculix import ccx_version, find_ccx, has_cc
 from hephaestus.modules.structural.fea import FEASolver
 from hephaestus.modules.structural.gate import run_validation_gate
 from hephaestus.modules.structural.mgcg import mgcg_status
-from hephaestus.modules.structural.simp import _build_passive_masks, run_simp
+from hephaestus.modules.structural.simp import OptimizationError, _build_passive_masks, run_simp
 from hephaestus.modules.structural.verify import verify_optimized_with_calculix
+from hephaestus.surrogate.coarse_to_fine import run_coarse_to_fine_simp
 from hephaestus.modules.thermal.fea import ThermalFEASolver
 from hephaestus.modules.thermal.gate import run_thermal_validation_gate
 from hephaestus.modules.thermal.simp import _build_thermal_masks, run_thermal_simp
@@ -358,14 +359,25 @@ def validate_spec(spec_path: str | Path) -> dict[str, Any]:
 
 
 def run_spec(
-    spec_path: str | Path, skip_gate: bool = False, skip_verify: bool = False
+    spec_path: str | Path,
+    skip_gate: bool = False,
+    skip_verify: bool = False,
+    coarse_to_fine: bool = False,
+    polish_iters: int = 15,
 ) -> dict[str, Any]:
     """run full pipeline (optional gate -> SIMP -> optional solid ccx verify -> watertight STL)."""
     spec = load_spec(spec_path)
     ds = spec.design_space
     grid = VoxelGrid(ds.nx, ds.ny, ds.nz, ds.voxel_mm)
+    c2f_report = None
 
-    if spec.physics == "thermal":
+    if coarse_to_fine:
+        if spec.physics != "structural":
+            raise OptimizationError("coarse_to_fine is currently supported for structural specs only")
+        gate_report = None if skip_gate else run_validation_gate(spec)
+        simp_res, c2f_report = run_coarse_to_fine_simp(spec, polish_iters=polish_iters)
+        ver_report = None if skip_verify else verify_optimized_with_calculix(spec, grid, simp_res)
+    elif spec.physics == "thermal":
         gate_report = None if skip_gate else run_thermal_validation_gate(spec)
         simp_res = run_thermal_simp(spec)
         ver_report = None if skip_verify else verify_thermal_with_calculix(spec, grid, simp_res)
@@ -388,7 +400,7 @@ def run_spec(
     )
     stl_dict = asdict(stl_audit)
     stl_dict["stl_path"] = str(stl_audit.stl_path)
-    return {
+    out = {
         "spec": spec.name,
         "physics": spec.physics,
         "gate": None if gate_report is None else asdict(gate_report),
@@ -396,6 +408,9 @@ def run_spec(
         "verify": None if ver_report is None else asdict(ver_report),
         "stl": stl_dict,
     }
+    if c2f_report is not None:
+        out["coarse_to_fine"] = asdict(c2f_report)
+    return out
 
 
 def run_sweep(

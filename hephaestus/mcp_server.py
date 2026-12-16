@@ -100,6 +100,8 @@ TOOLS: list[dict[str, Any]] = [
                 "spec_path": {"type": "string", "description": "Path to .toml spec file"},
                 "skip_gate": {"type": "boolean", "description": "Skip pre-opt solid-block CalculiX gate (default: false; set true for cutout/12k specs)"},
                 "skip_verify": {"type": "boolean", "description": "Skip post-opt solid-only CalculiX verify (default: false)"},
+                "coarse_to_fine": {"type": "boolean", "description": "Run fast 2x coarse solve -> trilinear upsample -> fine polish (default: false)"},
+                "polish_iters": {"type": "integer", "description": "Fine-grid polish iterations when coarse_to_fine is true (default: 15)"},
             },
             "required": ["spec_path"],
         },
@@ -174,7 +176,17 @@ def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             spec_path = _check_safe_path(args.get("spec_path"), "spec_path")
             skip_gate = bool(args.get("skip_gate", False))
             skip_verify = bool(args.get("skip_verify", False))
-            return _tool_result(api.run_spec(spec_path, skip_gate=skip_gate, skip_verify=skip_verify))
+            coarse_to_fine = bool(args.get("coarse_to_fine", False))
+            polish_iters = int(args.get("polish_iters", 15))
+            return _tool_result(
+                api.run_spec(
+                    spec_path,
+                    skip_gate=skip_gate,
+                    skip_verify=skip_verify,
+                    coarse_to_fine=coarse_to_fine,
+                    polish_iters=polish_iters,
+                )
+            )
         if name == "audit_stl":
             stl_path = _check_safe_path(args.get("stl_path"), "stl_path")
             return _tool_result(api.audit_stl(stl_path))

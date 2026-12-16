@@ -18,6 +18,7 @@ from hephaestus.modules.structural.calculix import CalculiXError
 from hephaestus.modules.structural.fea import SolverError
 from hephaestus.modules.structural.gate import GateReport, ValidationGateError, run_validation_gate
 from hephaestus.modules.structural.simp import OptimizationError, SimpResult, run_simp
+from hephaestus.surrogate.coarse_to_fine import CoarseToFineReport, run_coarse_to_fine_simp
 from hephaestus.modules.structural.verify import (
     PostVerifyError,
     PostVerifyReport,
@@ -407,12 +408,35 @@ def _cmd_validate(args: argparse.Namespace) -> int:
     return 0
 
 
+def _print_c2f_card(c2f: CoarseToFineReport, spec_name: str) -> None:
+    print_card(
+        tag="INFO",
+        title=f"coarse-to-fine ({spec_name})",
+        tldr=(
+            f"{c2f.coarse_grid} ({c2f.coarse_voxel_mm:g}mm, {c2f.coarse_iters} iters) -> "
+            f"{c2f.mode} -> {c2f.fine_grid} ({c2f.fine_voxel_mm:g}mm, {c2f.polish_iters} polish) in {c2f.total_time_s:.2f}s"
+        ),
+        fields=[
+            ("coarse", f"{c2f.coarse_grid} @ {c2f.coarse_voxel_mm:g}mm, {c2f.coarse_iters} iters, M_nd={c2f.coarse_greyness_mnd_pct:.2f}% ({c2f.coarse_time_s:.2f}s)"),
+            ("upsample", f"{c2f.mode} ({c2f.upsample_time_s:.3f}s)"),
+            ("polish", f"{c2f.fine_grid} @ {c2f.fine_voxel_mm:g}mm, {c2f.polish_iters} iters ({c2f.polish_time_s:.2f}s)"),
+        ],
+    )
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
     spec = load_spec(args.spec)
     ds = spec.design_space
     grid = VoxelGrid(ds.nx, ds.ny, ds.nz, ds.voxel_mm)
+    c2f_report: CoarseToFineReport | None = None
 
-    if spec.physics == "thermal":
+    if args.coarse_to_fine:
+        gate_report = None if args.skip_gate else run_validation_gate(spec)
+        if gate_report is not None and not args.json:
+            _print_gate_card(gate_report, spec.name)
+        simp_res, c2f_report = run_coarse_to_fine_simp(spec, polish_iters=args.polish_iters)
+        ver_report = None if args.skip_verify else verify_optimized_with_calculix(spec, grid, simp_res)
+    elif spec.physics == "thermal":
         gate_report = None if args.skip_gate else run_thermal_validation_gate(spec)
         if gate_report is not None and not args.json:
             _print_thermal_gate_card(gate_report, spec.name)
@@ -450,8 +474,12 @@ def _cmd_run(args: argparse.Namespace) -> int:
             "verify": None if ver_report is None else asdict(ver_report),
             "stl": stl_dict,
         }
+        if c2f_report is not None:
+            payload["coarse_to_fine"] = asdict(c2f_report)
         emit_json(payload)
     else:
+        if c2f_report is not None:
+            _print_c2f_card(c2f_report, spec.name)
         if spec.physics == "thermal":
             _print_thermal_simp_card(simp_res, spec.name, spec.material.name)
             if ver_report is not None:
@@ -569,6 +597,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("spec", help="path to TOML spec file")
     p_run.add_argument("--skip-gate", action="store_true", help="skip pre-opt CalculiX gate (debug only)")
     p_run.add_argument("--skip-verify", action="store_true", help="skip post-opt solid-only CalculiX check")
+    p_run.add_argument("--coarse-to-fine", action="store_true", help="run fast 2x coarse solve -> trilinear upsample -> fine polish")
+    p_run.add_argument("--polish-iters", type=int, default=15, help="fine-grid polish iterations for --coarse-to-fine (default: 15)")
     p_run.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     p_run.set_defaults(func=_cmd_run)
 
