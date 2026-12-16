@@ -3,54 +3,78 @@
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
-from scipy import sparse
-from scipy.spatial import cKDTree
+from scipy.fft import irfftn, next_fast_len, rfftn
+from scipy.ndimage import convolve as nd_convolve
 
 from hephaestus.core.grid import VoxelGrid
 
 
 class DensityFilter:
-    """row-normalized linear cone filter H built fast via KD-tree."""
+    """row-normalized linear cone filter via matrix-free 3D convolution (spatial or FFT)."""
+
+    _SPATIAL_KERNEL_LIMIT = 512
 
     def __init__(self, grid: VoxelGrid, min_thickness_mm: float):
         h_min = min(grid.dx, grid.dy, grid.dz)
         # at least 1.5 voxels kills 3D checkerboards even if the user asks for tiny min_thickness
         self.r_min_mm = max(1.5 * h_min, 0.5 * float(min_thickness_mm))
 
-        centers = grid.elem_centers
-        n = grid.n_elem
-        tree = cKDTree(centers)
-        pairs = tree.query_pairs(self.r_min_mm, output_type="ndarray")
+        rx = int(math.floor(self.r_min_mm / grid.dx + 1e-12))
+        ry = int(math.floor(self.r_min_mm / grid.dy + 1e-12))
+        rz = int(math.floor(self.r_min_mm / grid.dz + 1e-12))
 
-        if len(pairs) > 0:
-            i_idx = pairs[:, 0]
-            j_idx = pairs[:, 1]
-            dists = np.linalg.norm(centers[i_idx] - centers[j_idx], axis=1)
-            w_off = np.maximum(0.0, self.r_min_mm - dists)
+        ox, oy, oz = np.meshgrid(
+            np.arange(-rx, rx + 1, dtype=np.float64) * grid.dx,
+            np.arange(-ry, ry + 1, dtype=np.float64) * grid.dy,
+            np.arange(-rz, rz + 1, dtype=np.float64) * grid.dz,
+            indexing="ij",
+        )
+        kernel = np.maximum(0.0, self.r_min_mm - np.sqrt(ox * ox + oy * oy + oz * oz))
 
-            diag_idx = np.arange(n, dtype=np.int64)
-            w_diag = np.full(n, self.r_min_mm, dtype=np.float64)
-
-            rows = np.concatenate((diag_idx, i_idx, j_idx))
-            cols = np.concatenate((diag_idx, j_idx, i_idx))
-            vals = np.concatenate((w_diag, w_off, w_off))
+        self._shape = (grid.nx, grid.ny, grid.nz)
+        self._use_fft = kernel.size > self._SPATIAL_KERNEL_LIMIT
+        if not self._use_fft:
+            self._kernel = kernel
+            self._fft_shape = ()
+            self._slice = ()
+            self._kernel_fft = None
         else:
-            diag_idx = np.arange(n, dtype=np.int64)
-            rows = diag_idx
-            cols = diag_idx
-            vals = np.full(n, self.r_min_mm, dtype=np.float64)
+            s_full = (
+                grid.nx + kernel.shape[0] - 1,
+                grid.ny + kernel.shape[1] - 1,
+                grid.nz + kernel.shape[2] - 1,
+            )
+            self._fft_shape = tuple(next_fast_len(s, real=True) for s in s_full)
+            self._slice = (
+                slice(rx, rx + grid.nx),
+                slice(ry, ry + grid.ny),
+                slice(rz, rz + grid.nz),
+            )
+            self._kernel = None
+            self._kernel_fft = rfftn(kernel, s=self._fft_shape)
 
-        W = sparse.coo_matrix((vals, (rows, cols)), shape=(n, n)).tocsr()
-        row_sums = np.asarray(W.sum(axis=1)).ravel()
-        self.H = sparse.diags(1.0 / row_sums) @ W
+        self._inv_row_sums = 1.0 / self._convolve(np.ones(self._shape, dtype=np.float64))
+
+    def _convolve(self, arr_3d: np.ndarray) -> np.ndarray:
+        if not self._use_fft:
+            return nd_convolve(arr_3d, self._kernel, mode="constant", cval=0.0)
+        return irfftn(rfftn(arr_3d, s=self._fft_shape) * self._kernel_fft, s=self._fft_shape)[
+            self._slice
+        ]
 
     def apply(self, rho: np.ndarray) -> np.ndarray:
-        return self.H @ rho
+        arr_3d = np.reshape(rho, self._shape, order="F")
+        out_3d = self._convolve(arr_3d) * self._inv_row_sums
+        return np.ascontiguousarray(out_3d.reshape(-1, order="F"))
 
     def chain_rule(self, dproj: np.ndarray, df_drho_phys: np.ndarray) -> np.ndarray:
         """pull physical-space sensitivities back through projection and filter: H^T @ (df * dproj)."""
-        return self.H.T @ (df_drho_phys * dproj)
+        scaled_3d = np.reshape(df_drho_phys * dproj, self._shape, order="F") * self._inv_row_sums
+        out_3d = self._convolve(scaled_3d)
+        return np.ascontiguousarray(out_3d.reshape(-1, order="F"))
 
 
 def heaviside_project(

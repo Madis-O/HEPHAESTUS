@@ -446,7 +446,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         payload = {
             "physics": spec.physics,
             "gate": None if gate_report is None else asdict(gate_report),
-            "simp": {k: v for k, v in asdict(simp_res).items() if k != "rho_phys"},
+            "simp": {k: v for k, v in asdict(simp_res).items() if k not in ("rho_phys", "elem_ce")},
             "verify": None if ver_report is None else asdict(ver_report),
             "stl": stl_dict,
         }

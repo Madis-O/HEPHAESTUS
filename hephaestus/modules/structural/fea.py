@@ -129,7 +129,7 @@ def _rigid_body_modes(coords: np.ndarray) -> np.ndarray:
 
 
 class FEASolver:
-    """precomputes sparsity pattern, unit Ke, and rigid-body modes once per grid."""
+    """precomputes unit Ke once per grid and lazily builds sparsity/RBM data only if needed."""
 
     DIRECT_DOF_CUTOFF = 8_000
 
@@ -138,16 +138,13 @@ class FEASolver:
         self.nu = float(nu)
         self.ke_unit = stiffness_matrix_unit(grid.dx, grid.dy, grid.dz, self.nu)
         self._ke_flat = self.ke_unit.ravel()
-        self._rbm = _rigid_body_modes(grid.node_coords)
+        self._rbm: np.ndarray | None = None
         self._mgcg_cache: dict[bytes, MGCGSolver] = {}
         self._direct_cache: tuple[np.ndarray, bytes, object] | None = None
         self.mgcg_fallbacks = 0
         self._fallback_warned: set[str] = set()
-
-        # prebuild global COO row/col indices for every 24x24 entry of every element
-        dofs = grid.elem_dofs  # (n_elem, 24)
-        self._rows = np.repeat(dofs, 24, axis=1).ravel()
-        self._cols = np.tile(dofs, (1, 24)).ravel()
+        self._rows: np.ndarray | None = None
+        self._cols: np.ndarray | None = None
 
     def assemble(self, E_elem: np.ndarray) -> sparse.csr_matrix:
         """assemble global stiffness matrix K in CSR format."""
@@ -155,6 +152,12 @@ class FEASolver:
             raise ValueError(f"E_elem shape {E_elem.shape} != ({self.grid.n_elem},)")
         if np.any(~np.isfinite(E_elem)) or np.any(E_elem <= 0.0):
             raise SolverError("E_elem must be strictly positive and finite (no zero stiffness!)")
+
+        if self._rows is None or self._cols is None:
+            # prebuild global COO row/col indices only when sparse assembly is actually used
+            dofs = self.grid.elem_dofs  # (n_elem, 24)
+            self._rows = np.repeat(dofs, 24, axis=1).ravel()
+            self._cols = np.tile(dofs, (1, 24)).ravel()
 
         vals = (E_elem[:, None] * self._ke_flat[None, :]).ravel()
         K = sparse.coo_matrix(
@@ -168,6 +171,8 @@ class FEASolver:
         self, K_dir: sparse.bsr_matrix, free_mask: np.ndarray
     ) -> object:
         # 3x3 nodal blocks + 6 rigid-body modes keeps AMG fast even under 1e-9 SIMP void contrast
+        if self._rbm is None:
+            self._rbm = _rigid_body_modes(self.grid.node_coords)
         B_bc = self._rbm.copy()
         B_bc[~free_mask, :] = 0.0
         ml = pyamg.smoothed_aggregation_solver(

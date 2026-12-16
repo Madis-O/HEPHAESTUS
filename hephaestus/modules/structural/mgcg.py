@@ -16,7 +16,6 @@ from scipy import sparse
 from scipy.ndimage import maximum_filter
 from scipy.sparse import linalg as spla
 
-from pyamg.relaxation.relaxation import block_jacobi
 from pyamg.util.utils import get_block_diag
 
 from hephaestus.core.grid import VoxelGrid
@@ -188,9 +187,8 @@ class _MGLevel:
     r_buf: np.ndarray
     e_elem: np.ndarray | None = None
     coarse_lu: object | None = None
-    K_bc: sparse.csr_matrix | None = None    # galerkin levels (1+) only
+    K_bc: sparse.csr_matrix | sparse.bsr_matrix | None = None    # galerkin levels (1+) only
     P: sparse.csr_matrix | None = None       # prolongation to this level from the next one
-    dinv_blk: np.ndarray | None = None
 
 
 class MGCGSolver:
@@ -307,30 +305,59 @@ class MGCGSolver:
             self._l1_rows, self._l1_cols, self.levels[1].grid.n_dof,
         )
         for lvl in self.levels[1:]:
-            lvl.K_bc = galerkin.with_bcs(K, lvl.free_mask)
+            K_bc_csr = galerkin.with_bcs(K, lvl.free_mask)
             if lvl.stride_to_next is None:
-                lvl.coarse_lu = spla.splu(lvl.K_bc.tocsc())
+                lvl.K_bc = K_bc_csr
+                lvl.coarse_lu = spla.splu(K_bc_csr.tocsc())
                 break
-            lvl.dinv_blk = get_block_diag(lvl.K_bc.tobsr(blocksize=(3, 3)), blocksize=3, inv_flag=True)
+            K_bc_bsr = K_bc_csr.tobsr(blocksize=(3, 3))
+            lvl.K_bc = K_bc_bsr
+            dinv_blk = get_block_diag(K_bc_bsr, blocksize=3, inv_flag=True)
+            lvl.d_inv = np.ascontiguousarray(dinv_blk, dtype=np.float64).ravel()
             K = (lvl.P.T @ K @ lvl.P).tocsr()
 
     def _v_cycle_sparse(self, lvl_idx: int, b: np.ndarray, x: np.ndarray) -> None:
         """same symmetric V-cycle as level 0 but on the assembled galerkin matrices"""
         lvl = self.levels[lvl_idx]
-        x.fill(0.0)
         if lvl.stride_to_next is None:
             x[:] = lvl.coarse_lu.solve(b)
             x[lvl.free_mask == 0] = 0.0
             return
+
+        g = lvl.grid
         A = lvl.K_bc
-        block_jacobi(A, x, b, Dinv=lvl.dinv_blk, blocksize=3, iterations=self.N_SMOOTH, omega=self.OMEGA)
+        # sweep 0 from x=0 skips redundant A @ 0 matvec: x = omega * D_inv @ b
+        self.lib.c3d8_apply_dinv(
+            g.n_nodes, _dptr(lvl.d_inv), _u8ptr(lvl.free_mask), _dptr(b), _dptr(x), self.OMEGA
+        )
+        for _ in range(self.N_SMOOTH - 1):
+            r = b - A @ x
+            self.lib.c3d8_apply_dinv(
+                g.n_nodes, _dptr(lvl.d_inv), _u8ptr(lvl.free_mask), _dptr(r), _dptr(lvl.r_buf), self.OMEGA
+            )
+            x += lvl.r_buf
+
+        # residual r = b - A x, restrict -> recurse -> prolongate via compiled OpenMP C kernels
+        r = b - A @ x
+        sx, sy, sz = lvl.stride_to_next
         nxt = self.levels[lvl_idx + 1]
-        nxt.b_buf[:] = lvl.P.T @ (b - A @ x)
-        nxt.b_buf[nxt.free_mask == 0] = 0.0
+        self.lib.c3d8_restrict(
+            g.nx, g.ny, g.nz, sx, sy, sz,
+            _dptr(r), _dptr(nxt.b_buf), _u8ptr(nxt.free_mask),
+        )
         self._v_cycle_sparse(lvl_idx + 1, nxt.b_buf, nxt.x_buf)
-        x += lvl.P @ nxt.x_buf
-        x[lvl.free_mask == 0] = 0.0
-        block_jacobi(A, x, b, Dinv=lvl.dinv_blk, blocksize=3, iterations=self.N_SMOOTH, omega=self.OMEGA)
+        self.lib.c3d8_prolong_add(
+            g.nx, g.ny, g.nz, sx, sy, sz,
+            _dptr(nxt.x_buf), _dptr(x), _u8ptr(lvl.free_mask),
+        )
+
+        # symmetric post-smoothing
+        for _ in range(self.N_SMOOTH):
+            r = b - A @ x
+            self.lib.c3d8_apply_dinv(
+                g.n_nodes, _dptr(lvl.d_inv), _u8ptr(lvl.free_mask), _dptr(r), _dptr(lvl.r_buf), self.OMEGA
+            )
+            x += lvl.r_buf
 
     def _v_cycle(self, lvl_idx: int, b: np.ndarray, x: np.ndarray) -> None:
         lvl = self.levels[lvl_idx]
@@ -443,7 +470,8 @@ class MGCGSolver:
             rz_new = float(np.dot(r, z))
             if not np.isfinite(rz_new) or rz_new <= 0.0:
                 return None
-            p = z + (rz_new / rz) * p
+            p *= rz_new / rz
+            p += z
             rz = rz_new
 
         return None

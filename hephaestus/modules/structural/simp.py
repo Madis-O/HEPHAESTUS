@@ -60,6 +60,7 @@ class SimpResult:
     reinforce_voxels_added: int = 0
     reinforce_voxels_swapped: int = 0
     pre_reinforce_vm_mpa: float | None = None
+    elem_ce: np.ndarray | None = None
 
 
 def _symmetrize(arr_flat: np.ndarray, grid: VoxelGrid, axes: tuple[str, ...]) -> np.ndarray:
@@ -276,6 +277,11 @@ def run_simp(
     spec: Spec,
     optimizer: OCOptimizer | None = None,
     eta: float = 0.5,
+    warm_start_rho: np.ndarray | None = None,
+    stages_override: list[tuple[float, float]] | tuple[tuple[float, float], ...] | None = None,
+    max_iters_override: int | None = None,
+    save_rho: bool = True,
+    max_greyness_pct: float = 5.0,
 ) -> SimpResult:
     """run ramped 3D SIMP topology optimisation (OC or stress-constrained MMA)."""
     t0 = time.perf_counter()
@@ -320,19 +326,41 @@ def run_simp(
         load_weights = [w / max(r.compliance, 1e-30) for w, r in zip(load_weights, full_results)]
     initial_compliance = float(sum(w * r.compliance for w, r in zip(load_weights, full_results)))
 
-    init_vf = 0.85 if opt_cfg.objective == "min_mass" else opt_cfg.volume_fraction
-    rho = np.full(grid.n_elem, init_vf, dtype=np.float64)
+    if warm_start_rho is not None:
+        rho = np.asarray(warm_start_rho, dtype=np.float64).copy()
+        if rho.shape != (grid.n_elem,) or not np.all(np.isfinite(rho)):
+            raise ValueError(
+                f"warm_start_rho must be finite with shape ({grid.n_elem},), got {rho.shape}"
+            )
+        np.clip(rho, 0.0, 1.0, out=rho)
+    else:
+        init_vf = 0.85 if opt_cfg.objective == "min_mass" else opt_cfg.volume_fraction
+        rho = np.full(grid.n_elem, init_vf, dtype=np.float64)
     rho[passive_solid] = 1.0
     rho[passive_void] = 0.0
     rho = _symmetrize(rho, grid, opt_cfg.symmetry)
     rho[passive_solid] = 1.0
     rho[passive_void] = 0.0
 
-    beta0 = opt_cfg.beta_schedule[0]
-    p_final = opt_cfg.penalty_schedule[-1]
-    stages: list[tuple[float, float]] = [(float(p), float(beta0)) for p in opt_cfg.penalty_schedule]
-    for b in opt_cfg.beta_schedule[1:]:
-        stages.append((float(p_final), float(b)))
+    if stages_override is not None:
+        if not stages_override:
+            raise ValueError("stages_override cannot be empty")
+        stages = []
+        for p_s, b_s in stages_override:
+            pf, bf = float(p_s), float(b_s)
+            if pf < 1.0 or bf < 1.0:
+                raise ValueError(f"stages_override entries must have p >= 1 and beta >= 1, got {(pf, bf)}")
+            stages.append((pf, bf))
+    else:
+        beta0 = opt_cfg.beta_schedule[0]
+        p_final = opt_cfg.penalty_schedule[-1]
+        stages = [(float(p), float(beta0)) for p in opt_cfg.penalty_schedule]
+        for b in opt_cfg.beta_schedule[1:]:
+            stages.append((float(p_final), float(b)))
+
+    max_stage_iters = opt_cfg.max_iters_per_stage if max_iters_override is None else int(max_iters_override)
+    if max_stage_iters < 1:
+        raise ValueError(f"max_iters_override must be >= 1, got {max_stage_iters}")
 
     use_mma = (optimizer is None) and (opt_cfg.optimizer == "mma")
     allowable = opt_cfg.allowable_stress_mpa
@@ -400,7 +428,7 @@ def run_simp(
         c_prev: float | None = None
         last_change = 1.0
 
-        for stage_it in range(1, opt_cfg.max_iters_per_stage + 1):
+        for stage_it in range(1, max_stage_iters + 1):
             total_iters += 1
             t_it = time.perf_counter()
             rho_phys, dproj, oh_cache = _project_field(
@@ -595,16 +623,16 @@ def run_simp(
             file=sys.stderr,
             flush=True,
         )
-    p_end = float(opt_cfg.penalty_schedule[-1])
-    beta_end = float(opt_cfg.beta_schedule[-1])
+    p_end, beta_end = stages[-1]
     rho_phys, _, _ = _project_field(
         dens_filter, grid, rho, beta_end, eta_i, passive_void, opt_cfg.am_overhang_axis, passive_solid=passive_solid
     )
-    # dump the design before any check can kill it, lost 2 hours of finished thigh to a late abort once
-    rho_path = Path(spec.export.stl_path).with_name(Path(spec.export.stl_path).stem + "_rho.npy")
-    rho_path.parent.mkdir(parents=True, exist_ok=True)
-    np.save(rho_path, rho_phys)
-    print(f"[simp] design saved -> {rho_path}", file=sys.stderr, flush=True)
+    if save_rho:
+        # dump the design before any check can kill it, lost 2 hours of finished thigh to a late abort once
+        rho_path = Path(spec.export.stl_path).with_name(Path(spec.export.stl_path).stem + "_rho.npy")
+        rho_path.parent.mkdir(parents=True, exist_ok=True)
+        np.save(rho_path, rho_phys)
+        print(f"[simp] design saved -> {rho_path}", file=sys.stderr, flush=True)
     rho_phys, n_comp, pruned_dust = _check_connectivity_and_prune(
         rho_phys, grid, clamp_elems, load_elems
     )
@@ -650,6 +678,9 @@ def run_simp(
         E_final, load_vectors, fixed_dofs, solver="auto", u0_list=u_prev_list, rtol=1e-7
     )
     final_compliance = float(sum(w * r.compliance for w, r in zip(load_weights, final_results)))
+    final_weighted_ce = np.zeros(grid.n_elem, dtype=np.float64)
+    for w, r in zip(load_weights, final_results):
+        final_weighted_ce += w * r.elem_ce
 
     vf_actual = float(np.mean(rho_phys))
     m_nd = discreteness_mnd(rho_phys)
@@ -663,9 +694,9 @@ def run_simp(
         if vf_actual <= 0.02 or vf_actual >= 0.98:
             raise OptimizationError(f"min_mass produced degenerate volume fraction {vf_actual:.4f}")
 
-    if m_nd > 5.0:
+    if m_nd > max_greyness_pct:
         raise OptimizationError(
-            f"design stayed grey (M_nd = {m_nd:.2f}% > 5.0%) — bump beta_schedule or max_iters"
+            f"design stayed grey (M_nd = {m_nd:.2f}% > {max_greyness_pct:.1f}%) — bump beta_schedule or max_iters"
         )
 
     worst_disp_abs = 0.0
@@ -715,4 +746,5 @@ def run_simp(
         reinforce_voxels_added=rf_added,
         reinforce_voxels_swapped=rf_swapped,
         pre_reinforce_vm_mpa=pre_rf_vm,
+        elem_ce=final_weighted_ce,
     )
