@@ -1,0 +1,197 @@
+# mac-shin — MAC's 250 mm robot dog shin from Madis-O/M.C.F.D. gen/topopt_shin.py + linkage.py
+# x = knee (26 mm) to foot (276 mm, R16 -> 292 mm), y = fore-aft, z = knee/lever joint axis (slot around z=20).
+# Build envelope first: python specs/mac_shin_envelope.py
+
+[meta]
+name = "mac-shin"
+
+[design_space]
+length_mm = 292.0
+height_mm = 64.0
+width_mm = 40.0
+voxel_mm = 2.0
+stl_envelope = "../out/mac_shin_envelope.stl"
+
+[material]
+name = "Al6061-T6"
+E_mpa = 68900.0
+nu = 0.33
+yield_mpa = 276.0
+
+# Pinned knee bore inside the thigh clevis hub
+[boundary]
+region = "bore"
+center_mm = [26.0, 32.0, 20.0]
+axis = "z"
+radius_mm = 10.0
+spans_mm = [[12.0, 28.0]]
+
+# Exact coupled MCFD shin load cases: foot force + linkage rod force balanced about the knee (tau <= 180 Nm)
+[[loads]]
+name = "stand_foot"
+group = "stand"
+region = "bore"
+center_mm = [276.0, 32.0, 20.0]
+axis = "z"
+radius_mm = 8.0
+spans_mm = [[10.0, 30.0]]
+force_n = [-858.0, -688.36, 0.0]
+
+[[loads]]
+name = "stand_rod"
+group = "stand"
+region = "bore"
+center_mm = [65.7085, 27.1799, 20.0]
+axis = "z"
+radius_mm = 4.0
+spans_mm = [[12.0, 16.0], [24.0, 28.0]]
+force_n = [937.2, 4220.05, 0.0]
+
+[[loads]]
+name = "brake_foot"
+group = "brake"
+region = "bore"
+center_mm = [276.0, 32.0, 20.0]
+axis = "z"
+radius_mm = 8.0
+spans_mm = [[10.0, 30.0]]
+force_n = [-932.53, -670.29, 0.0]
+
+[[loads]]
+name = "brake_rod"
+group = "brake"
+region = "bore"
+center_mm = [65.7085, 27.1799, 20.0]
+axis = "z"
+radius_mm = 4.0
+spans_mm = [[12.0, 16.0], [24.0, 28.0]]
+force_n = [1424.46, 4047.18, 0.0]
+
+[[loads]]
+name = "push_foot"
+group = "push"
+region = "bore"
+center_mm = [276.0, 32.0, 20.0]
+axis = "z"
+radius_mm = 8.0
+spans_mm = [[10.0, 30.0]]
+force_n = [-941.87, -657.09, 0.0]
+
+[[loads]]
+name = "push_rod"
+group = "push"
+region = "bore"
+center_mm = [65.7085, 27.1799, 20.0]
+axis = "z"
+radius_mm = 4.0
+spans_mm = [[12.0, 16.0], [24.0, 28.0]]
+force_n = [1396.41, 3967.48, 0.0]
+
+[[loads]]
+name = "side_foot"
+group = "side"
+region = "bore"
+center_mm = [276.0, 32.0, 20.0]
+axis = "z"
+radius_mm = 8.0
+spans_mm = [[10.0, 30.0]]
+force_n = [-858.0, -688.36, 330.0]
+
+[[loads]]
+name = "side_rod"
+group = "side"
+region = "bore"
+center_mm = [65.7085, 27.1799, 20.0]
+axis = "z"
+radius_mm = 4.0
+spans_mm = [[12.0, 16.0], [24.0, 28.0]]
+force_n = [937.2, 4220.05, 0.0]
+
+[[loads]]
+name = "crouch_foot"
+group = "crouch"
+region = "bore"
+center_mm = [276.0, 32.0, 20.0]
+axis = "z"
+radius_mm = 8.0
+spans_mm = [[10.0, 30.0]]
+force_n = [-322.22, -720.0, 0.0]
+
+[[loads]]
+name = "crouch_rod"
+group = "crouch"
+region = "bore"
+center_mm = [65.7085, 27.1799, 20.0]
+axis = "z"
+radius_mm = 4.0
+spans_mm = [[12.0, 16.0], [24.0, 28.0]]
+force_n = [-4542.91, 5084.48, 0.0]
+
+[[keep_out]]
+name = "knee_bore"
+shape = "cylinder"
+center_mm = [26.0, 32.0, 20.0]
+axis = "z"
+radius_mm = 10.0
+length_mm = 40.0
+
+[[keep_out]]
+name = "lever_pin_bore"
+shape = "cylinder"
+center_mm = [65.7085, 27.1799, 20.0]
+axis = "z"
+radius_mm = 4.0
+length_mm = 40.0
+
+[[keep_in]]
+name = "knee_seat"
+shape = "cylinder"
+center_mm = [26.0, 32.0, 20.0]
+axis = "z"
+radius_mm = 16.0
+inner_radius_mm = 10.1
+length_mm = 16.0
+
+[[keep_in]]
+name = "pin_cheek_low"
+shape = "cylinder"
+center_mm = [65.7085, 27.1799, 14.0]
+axis = "z"
+radius_mm = 9.0
+inner_radius_mm = 4.1
+length_mm = 4.0
+
+[[keep_in]]
+name = "pin_cheek_high"
+shape = "cylinder"
+center_mm = [65.7085, 27.1799, 26.0]
+axis = "z"
+radius_mm = 9.0
+inner_radius_mm = 4.1
+length_mm = 4.0
+
+[[keep_in]]
+name = "foot_ball"
+shape = "cylinder"
+center_mm = [276.0, 32.0, 20.0]
+axis = "z"
+radius_mm = 12.0
+length_mm = 24.0
+
+[optimize]
+optimizer = "mma"
+objective = "min_compliance"
+volume_fraction = 0.14
+min_thickness_mm = 8.0
+penalty_schedule = [3.0]
+beta_schedule = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0]
+max_iters_per_stage = 35
+normalize_loads = true
+move_limit = 0.2
+tol = 0.01
+
+[export]
+stl_path = "out/mac_shin.stl"
+max_volume_drift_pct = 2.0
+upsample = 2
+smooth_iters = 16

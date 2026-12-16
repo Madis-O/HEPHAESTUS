@@ -209,10 +209,13 @@ def _build_passive_masks(
     for prim in spec.keep_out:
         passive_void |= grid.region_elements(prim)
 
-    # a bore load's 1-ring reaches into the hole itself, those stay void (only bores, face loads still scream)
+    # a bore's 1-ring reaches into the hole itself, those stay void (only bores, face loads/clamps still scream)
     if any(lc.region == "bore" for lc in spec.loads):
         passive_solid &= ~(passive_void & np.isin(np.arange(grid.n_elem), load_elems))
         load_elems = load_elems[~passive_void[load_elems]]  # or the island check calls the hole "detached"
+    if spec.boundary.region == "bore":
+        passive_solid &= ~(passive_void & np.isin(np.arange(grid.n_elem), clamp_elems))
+        clamp_elems = clamp_elems[~passive_void[clamp_elems]]
     overlap = passive_solid & passive_void
     if np.any(overlap):
         raise OptimizationError(
@@ -293,7 +296,7 @@ def run_simp(
 
     load_pairs = build_load_vectors(grid, spec.loads)
     load_vectors = [fk for _, fk in load_pairs]
-    load_weights = [lc.weight for lc in spec.loads]
+    load_weights = [lc.weight for lc, _ in load_pairs]
 
     dens_filter = DensityFilter(grid, opt_cfg.min_thickness_mm)
     passive_solid, passive_void, clamp_elems, load_elems, stress_mask = _build_passive_masks(
@@ -321,7 +324,7 @@ def run_simp(
     full_results = fea.solve_many(E_full, load_vectors, fixed_dofs, solver="auto")
     if opt_cfg.normalize_loads:
         # compliance goes with F^2, raw sum lets the 6.5 kN case drown the 550 N one. each case counts by its own start
-        for lc, r in zip(spec.loads, full_results):
+        for (lc, _), r in zip(load_pairs, full_results):
             print(f"[simp] load {lc.name}: c0 {r.compliance:.4e} (solid)", file=sys.stderr, flush=True)
         load_weights = [w / max(r.compliance, 1e-30) for w, r in zip(load_weights, full_results)]
     initial_compliance = float(sum(w * r.compliance for w, r in zip(load_weights, full_results)))

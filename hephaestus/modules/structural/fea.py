@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import sys
 import time
 
@@ -99,8 +99,22 @@ def _single_load_vector(grid: VoxelGrid, lc: LoadCase) -> np.ndarray:
 def build_load_vectors(
     grid: VoxelGrid, loads: tuple[LoadCase, ...] | list[LoadCase]
 ) -> list[tuple[LoadCase, np.ndarray]]:
-    """build one independent global force vector per load case."""
-    return [(lc, _single_load_vector(grid, lc)) for lc in loads]
+    """build one global force vector per independent load case or grouped load set."""
+    out: list[tuple[LoadCase, np.ndarray]] = []
+    group_idx: dict[str, int] = {}
+    for lc in loads:
+        vec = _single_load_vector(grid, lc)
+        if lc.group is None:
+            out.append((lc, vec))
+            continue
+        idx = group_idx.get(lc.group)
+        if idx is None:
+            group_idx[lc.group] = len(out)
+            out.append((replace(lc, name=lc.group), vec))
+        else:
+            rep_lc, acc = out[idx]
+            out[idx] = (rep_lc, acc + vec)
+    return out
 
 
 def build_load_vector(grid: VoxelGrid, loads: tuple[LoadCase, ...] | list[LoadCase]) -> np.ndarray:

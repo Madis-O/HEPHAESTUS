@@ -67,7 +67,7 @@ def verify_tm_with_calculix(
 
     load_pairs = build_load_vectors(grid, spec.loads)
     f_mech = np.zeros(grid.n_dof, dtype=np.float64)
-    w_tot = sum(lc.weight for lc in spec.loads)
+    w_tot = sum(lc.weight for lc, _ in load_pairs)
     for lc, fk in load_pairs:
         f_mech += (lc.weight / w_tot) * fk
 

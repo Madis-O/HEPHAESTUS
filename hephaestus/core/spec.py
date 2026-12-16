@@ -9,6 +9,7 @@ from pathlib import Path
 import tomllib
 
 VALID_FACES = frozenset({"x_min", "x_max", "y_min", "y_max", "z_min", "z_max"})
+VALID_BOUNDARY_REGIONS = frozenset({"face", "bore"})
 VALID_LOAD_REGIONS = frozenset({"full_face", "bottom_edge", "mid_line", "bore"})
 VALID_AXES = frozenset({"x", "y", "z"})
 VALID_BUILD_DIRS = frozenset({"+x", "-x", "+y", "-y", "+z", "-z"})
@@ -46,13 +47,18 @@ class Material:
 
 @dataclass(frozen=True)
 class Boundary:
-    fixed_face: str
+    fixed_face: str = ""
     box_min_mm: tuple[float, float, float] | None = None
     box_max_mm: tuple[float, float, float] | None = None
     sink_temp_c: float = 25.0
     ring_center_mm: tuple[float, float, float] | None = None  # bolt ring: only clamp face nodes in r_in..r_out
     ring_axis: str = "z"
     ring_r_mm: tuple[float, float] | None = None
+    region: str = "face"
+    center_mm: tuple[float, float, float] | None = None
+    axis: str = "z"
+    radius_mm: float = 0.0
+    spans_mm: tuple[tuple[float, float], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -70,6 +76,7 @@ class LoadCase:
     radius_mm: float = 0.0
     spans_mm: tuple[tuple[float, float], ...] = ()  # axial stretches that get load (cheeks), empty = all
     moment_nm: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    group: str | None = None
 
 
 @dataclass(frozen=True)
@@ -329,43 +336,78 @@ def load_spec(path: str | Path) -> Spec:
     )
 
     bnd_raw = _require_section(raw, "boundary")
-    fixed_face = str(bnd_raw.get("fixed_face", "")).strip()
-    if fixed_face not in VALID_FACES:
+    bnd_region = str(bnd_raw.get("region", "face")).strip()
+    if bnd_region not in VALID_BOUNDARY_REGIONS:
         raise SpecError(
-            f"boundary.fixed_face must be one of {sorted(VALID_FACES)}, got {fixed_face!r}"
+            f"boundary.region must be one of {sorted(VALID_BOUNDARY_REGIONS)}, got {bnd_region!r}"
         )
-    bnd_bmin = _vec3(bnd_raw["box_min_mm"], "boundary.box_min_mm") if "box_min_mm" in bnd_raw else None
-    bnd_bmax = _vec3(bnd_raw["box_max_mm"], "boundary.box_max_mm") if "box_max_mm" in bnd_raw else None
-    if (bnd_bmin is None) != (bnd_bmax is None):
-        raise SpecError("boundary must set both box_min_mm and box_max_mm together")
-    if bnd_bmin is not None and bnd_bmax is not None:
-        for a, lo, hi in zip(("x", "y", "z"), bnd_bmin, bnd_bmax):
-            if lo > hi:
-                raise SpecError(f"boundary.box_min_mm.{a} ({lo}) must be <= box_max_mm.{a} ({hi})")
     sink_temp_raw = bnd_raw.get("sink_temp_c", 25.0)
     if isinstance(sink_temp_raw, bool) or not isinstance(sink_temp_raw, (int, float)):
         raise SpecError(f"boundary.sink_temp_c must be a number, got {sink_temp_raw!r}")
     sink_temp_c = float(sink_temp_raw)
     if not math.isfinite(sink_temp_c):
         raise SpecError(f"boundary.sink_temp_c must be finite, got {sink_temp_raw!r}")
-    ring_c = _vec3(bnd_raw["ring_center_mm"], "boundary.ring_center_mm") if "ring_center_mm" in bnd_raw else None
-    ring_r = None
-    ring_axis = str(bnd_raw.get("ring_axis", "z")).strip()
-    if ring_c is not None:
-        if ring_axis not in VALID_AXES:
-            raise SpecError(f"boundary.ring_axis must be x, y or z, got {ring_axis!r}")
-        rr = bnd_raw.get("ring_r_mm")
-        if not isinstance(rr, list) or len(rr) != 2 or not (0.0 <= float(rr[0]) < float(rr[1])):
-            raise SpecError(f"boundary.ring_r_mm must be [r_in, r_out] with 0 <= r_in < r_out, got {rr!r}")
-        ring_r = (float(rr[0]), float(rr[1]))
-    elif "ring_r_mm" in bnd_raw:
-        raise SpecError("boundary.ring_r_mm needs boundary.ring_center_mm")
+
+    fixed_face = ""
+    bnd_bmin: tuple[float, float, float] | None = None
+    bnd_bmax: tuple[float, float, float] | None = None
+    ring_c: tuple[float, float, float] | None = None
+    ring_axis = "z"
+    ring_r: tuple[float, float] | None = None
+    bnd_center: tuple[float, float, float] | None = None
+    bnd_axis = "z"
+    bnd_radius = 0.0
+    bnd_spans: tuple[tuple[float, float], ...] = ()
+
+    if bnd_region == "bore":
+        for bad_key in ("box_min_mm", "box_max_mm", "ring_center_mm", "ring_r_mm"):
+            if bad_key in bnd_raw:
+                raise SpecError(f"boundary.{bad_key} is not valid when boundary.region='bore'")
+        bnd_center = _vec3(bnd_raw.get("center_mm"), "boundary.center_mm")
+        bnd_axis = str(bnd_raw.get("axis", "")).strip()
+        if bnd_axis not in VALID_AXES:
+            raise SpecError(f"boundary.axis must be x, y or z for a bore boundary, got {bnd_axis!r}")
+        bnd_radius = _pos_float(bnd_raw.get("radius_mm"), "boundary.radius_mm")
+        spans_raw = bnd_raw.get("spans_mm", [])
+        if not isinstance(spans_raw, list) or any(
+            not isinstance(s, list) or len(s) != 2 or float(s[0]) >= float(s[1]) for s in spans_raw
+        ):
+            raise SpecError("boundary.spans_mm must be a list of [lo, hi] pairs with lo < hi")
+        bnd_spans = tuple((float(s[0]), float(s[1])) for s in spans_raw)
+    else:
+        fixed_face = str(bnd_raw.get("fixed_face", "")).strip()
+        if fixed_face not in VALID_FACES:
+            raise SpecError(
+                f"boundary.fixed_face must be one of {sorted(VALID_FACES)}, got {fixed_face!r}"
+            )
+        bnd_bmin = _vec3(bnd_raw["box_min_mm"], "boundary.box_min_mm") if "box_min_mm" in bnd_raw else None
+        bnd_bmax = _vec3(bnd_raw["box_max_mm"], "boundary.box_max_mm") if "box_max_mm" in bnd_raw else None
+        if (bnd_bmin is None) != (bnd_bmax is None):
+            raise SpecError("boundary must set both box_min_mm and box_max_mm together")
+        if bnd_bmin is not None and bnd_bmax is not None:
+            for a, lo, hi in zip(("x", "y", "z"), bnd_bmin, bnd_bmax):
+                if lo > hi:
+                    raise SpecError(f"boundary.box_min_mm.{a} ({lo}) must be <= box_max_mm.{a} ({hi})")
+        ring_c = _vec3(bnd_raw["ring_center_mm"], "boundary.ring_center_mm") if "ring_center_mm" in bnd_raw else None
+        ring_axis = str(bnd_raw.get("ring_axis", "z")).strip()
+        if ring_c is not None:
+            if ring_axis not in VALID_AXES:
+                raise SpecError(f"boundary.ring_axis must be x, y or z, got {ring_axis!r}")
+            rr = bnd_raw.get("ring_r_mm")
+            if not isinstance(rr, list) or len(rr) != 2 or not (0.0 <= float(rr[0]) < float(rr[1])):
+                raise SpecError(f"boundary.ring_r_mm must be [r_in, r_out] with 0 <= r_in < r_out, got {rr!r}")
+            ring_r = (float(rr[0]), float(rr[1]))
+        elif "ring_r_mm" in bnd_raw:
+            raise SpecError("boundary.ring_r_mm needs boundary.ring_center_mm")
+
     boundary = Boundary(
         fixed_face=fixed_face, box_min_mm=bnd_bmin, box_max_mm=bnd_bmax, sink_temp_c=sink_temp_c,
         ring_center_mm=ring_c, ring_axis=ring_axis, ring_r_mm=ring_r,
+        region=bnd_region, center_mm=bnd_center, axis=bnd_axis, radius_mm=bnd_radius, spans_mm=bnd_spans,
     )
 
     loads: list[LoadCase] = []
+    group_weights: dict[str, float] = {}
     loads_raw = raw.get("loads")
     if physics in ("structural", "thermomechanical"):
         if not isinstance(loads_raw, list) or not loads_raw:
@@ -381,7 +423,7 @@ def load_spec(path: str | Path) -> Spec:
                 face = ""  # bore loads sit on a pin hole, not a box face
             elif face not in VALID_FACES:
                 raise SpecError(f"loads[{i}].face must be one of {sorted(VALID_FACES)}, got {face!r}")
-            if face == fixed_face:
+            if fixed_face and face == fixed_face:
                 raise SpecError(
                     f"loads[{i}].face ({face}) is the clamped face — force would vanish into the wall"
                 )
@@ -398,6 +440,15 @@ def load_spec(path: str | Path) -> Spec:
             if (fx * fx + fy * fy + fz * fz) == 0.0:
                 raise SpecError(f"loads[{i}].force_n cannot be [0, 0, 0]")
             weight = _pos_float(item.get("weight", 1.0), f"loads[{i}].weight")
+            lgroup = str(item["group"]).strip() or None if "group" in item else None
+            if lgroup is not None:
+                prev_w = group_weights.get(lgroup)
+                if prev_w is None:
+                    group_weights[lgroup] = weight
+                elif not math.isclose(prev_w, weight, rel_tol=1e-9, abs_tol=1e-12):
+                    raise SpecError(
+                        f"loads[{i}] in group {lgroup!r} has weight={weight}, expected {prev_w} to match group"
+                    )
             lc_bmin = _vec3(item["box_min_mm"], f"loads[{i}].box_min_mm") if "box_min_mm" in item else None
             lc_bmax = _vec3(item["box_max_mm"], f"loads[{i}].box_max_mm") if "box_max_mm" in item else None
             if (lc_bmin is None) != (lc_bmax is None):
@@ -430,6 +481,7 @@ def load_spec(path: str | Path) -> Spec:
                     weight=weight,
                     box_min_mm=lc_bmin,
                     box_max_mm=lc_bmax,
+                    group=lgroup,
                     **bore,
                 )
             )
@@ -458,7 +510,7 @@ def load_spec(path: str | Path) -> Spec:
                 face = str(item.get("face", "")).strip()
                 if face not in VALID_FACES:
                     raise SpecError(f"heat_loads[{i}].face must be one of {sorted(VALID_FACES)}, got {face!r}")
-                if face == fixed_face:
+                if fixed_face and face == fixed_face:
                     raise SpecError(
                         f"heat_loads[{i}].face ({face}) is the Dirichlet sink face — heat vanishes straight to sink"
                     )

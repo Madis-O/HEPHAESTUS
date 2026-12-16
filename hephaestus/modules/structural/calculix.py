@@ -37,6 +37,8 @@ class SubsetCCXResult:
     max_vm_mpa: float
     n_active_elems: int
     runtime_s: float
+    active_elems: np.ndarray | None = None
+    gp_vm: np.ndarray | None = None
 
 
 def _ccx_install_hint() -> str:
@@ -69,6 +71,13 @@ def find_ccx() -> Path:
                 for m in matches:
                     if m.is_file():
                         return m
+    else:
+        pf = Path(r"C:\Program Files")
+        if pf.is_dir():
+            matches = sorted(pf.glob("FreeCAD*/bin/ccx.exe"), reverse=True)
+            for m in matches:
+                if m.is_file():
+                    return m
 
     raise CalculiXError(f"CalculiX (ccx) not found. Install it with: {_ccx_install_hint()}")
 
@@ -393,9 +402,12 @@ def run_ccx_subset(
         )
 
     dt = time.perf_counter() - t0
+    gp_vm = von_mises(gp_stress)
     return SubsetCCXResult(
         tip_disp=tip_disp,
-        max_vm_mpa=float(np.max(von_mises(gp_stress))),
+        max_vm_mpa=float(np.max(gp_vm)),
         n_active_elems=len(active_elems),
         runtime_s=dt,
+        active_elems=active_elems,
+        gp_vm=gp_vm,
     )

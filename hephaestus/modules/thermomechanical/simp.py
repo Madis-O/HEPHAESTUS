@@ -215,7 +215,7 @@ def run_tm_simp(spec: Spec, eta: float = 0.5) -> TMSimpResult:
 
     load_pairs = build_load_vectors(grid, spec.loads)
     f_mech = np.zeros(grid.n_dof, dtype=np.float64)
-    total_w = sum(lc.weight for lc in spec.loads)
+    total_w = sum(lc.weight for lc, _ in load_pairs)
     for lc, fk in load_pairs:
         f_mech += (lc.weight / total_w) * fk
 

@@ -131,7 +131,11 @@ class VoxelGrid:
         return np.flatnonzero(mask)
 
     def boundary_nodes(self, boundary: Boundary) -> np.ndarray:
-        """return 0-based node IDs for a boundary (full face or restricted to box_min_mm..box_max_mm)."""
+        """return 0-based node IDs for a boundary (bore or outer face/box/ring)."""
+        if boundary.region == "bore":
+            return self._bore_nodes(
+                boundary.center_mm, boundary.axis, boundary.radius_mm, boundary.spans_mm, "boundary bore"
+            )
         nodes = self.face_nodes(boundary.fixed_face)
         if boundary.box_min_mm is not None and boundary.box_max_mm is not None:
             coords = self.node_coords[nodes]
@@ -158,20 +162,28 @@ class VoxelGrid:
         d[:, "xyz".index(axis)] = 0.0
         return np.linalg.norm(d, axis=1)
 
+    def _bore_nodes(
+        self, center_mm, axis: str, radius_mm: float, spans_mm, label: str
+    ) -> np.ndarray:
+        """nodes on a pin bore surface (radius .. radius + 0.75 voxel), filtered by spans_mm if given."""
+        coords = self.node_coords
+        r = self._radial_mm(coords, center_mm, axis)
+        h = min(self.dx, self.dy, self.dz)
+        keep = (r >= radius_mm - 1e-6) & (r <= radius_mm + 0.75 * h)
+        if spans_mm:
+            a = coords[:, "xyz".index(axis)]
+            keep &= np.any([(a >= lo - 1e-6) & (a <= hi + 1e-6) for lo, hi in spans_mm], axis=0)
+        nodes = np.flatnonzero(keep)
+        if len(nodes) == 0:
+            raise ValueError(f"{label} caught zero nodes, check center/radius/spans")
+        return nodes
+
     def bore_nodes(self, lc) -> np.ndarray:
         """nodes on a pin bore surface (radius .. radius + 0.75 voxel), only inside spans_mm along the axis if given.
         outside-only so every node touches the seat ring, a node floating in the hole would take the load alone"""
-        coords = self.node_coords
-        r = self._radial_mm(coords, lc.center_mm, lc.axis)
-        h = min(self.dx, self.dy, self.dz)
-        keep = (r >= lc.radius_mm - 1e-6) & (r <= lc.radius_mm + 0.75 * h)
-        if lc.spans_mm:
-            a = coords[:, "xyz".index(lc.axis)]
-            keep &= np.any([(a >= lo - 1e-6) & (a <= hi + 1e-6) for lo, hi in lc.spans_mm], axis=0)
-        nodes = np.flatnonzero(keep)
-        if len(nodes) == 0:
-            raise ValueError(f"bore load {lc.name!r} caught zero nodes, check center/radius/spans")
-        return nodes
+        return self._bore_nodes(
+            lc.center_mm, lc.axis, lc.radius_mm, lc.spans_mm, f"bore load {lc.name!r}"
+        )
 
     def load_nodes(self, lc) -> tuple[np.ndarray, np.ndarray]:
         """(node_ids, weights) for any load case, face regions and bores. one door so nobody forgets bores"""
@@ -182,6 +194,9 @@ class VoxelGrid:
 
     def boundary_elements(self, boundary: Boundary) -> np.ndarray:
         """return 0-based element IDs anchored to the clamped boundary nodes."""
+        if boundary.region == "bore":
+            bnodes = self.boundary_nodes(boundary)
+            return np.flatnonzero(np.isin(self.elem_nodes, bnodes).any(axis=1))
         if boundary.box_min_mm is None and boundary.ring_center_mm is None:
             return self.face_elements(boundary.fixed_face)
         bnodes = self.boundary_nodes(boundary)
