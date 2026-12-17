@@ -93,6 +93,21 @@ def prolongation(fine_dims: tuple[int, int, int], stride: tuple[int, int, int]) 
 
 def with_bcs(K: sparse.csr_matrix, free_mask: np.ndarray) -> sparse.csr_matrix:
     """zero clamped rows/cols, 1 on their diagonal so the level stays SPD and block-aligned"""
-    free = free_mask.astype(np.float64)
-    D = sparse.diags(free)
-    return (D @ K @ D + sparse.diags(1.0 - free)).tocsr()
+    free = np.asarray(free_mask, dtype=np.bool_)
+    n_dof = int(K.shape[0])
+    if not K.has_canonical_format:
+        K = K.copy()
+        K.sum_duplicates()
+        K.sort_indices()
+    rows = np.repeat(np.arange(n_dof, dtype=K.indices.dtype), np.diff(K.indptr))
+    cols = K.indices
+    data = K.data.copy()
+    clamped = ~free
+    data[clamped[rows] | clamped[cols]] = 0.0
+    clamped_diag = (rows == cols) & clamped[rows]
+    n_clamped = int(np.sum(clamped))
+    if int(np.sum(clamped_diag)) == n_clamped:
+        data[clamped_diag] = 1.0
+        return sparse.csr_matrix((data, K.indices, K.indptr), shape=K.shape, copy=False)
+    out = sparse.csr_matrix((data, K.indices, K.indptr), shape=K.shape, copy=False)
+    return (out + sparse.diags(clamped.astype(np.float64))).tocsr()

@@ -17,8 +17,6 @@ from scipy import sparse
 from scipy.ndimage import maximum_filter
 from scipy.sparse import linalg as spla
 
-from pyamg.util.utils import get_block_diag
-
 from hephaestus.core.grid import VoxelGrid
 from hephaestus.modules.structural import galerkin
 from hephaestus.modules.structural.element import stiffness_matrix_unit
@@ -205,6 +203,9 @@ def _compile_and_load_lib() -> ctypes.CDLL | None:
         _C_U8_PTR, _C_DBL_PTR, _C_DBL_PTR, _C_DBL_PTR, _C_DBL_PTR,
         ctypes.c_double, ctypes.c_int,
     ]
+    lib.c3d8_bsr3_diag_inv.argtypes = [
+        ctypes.c_int, _C_I32_PTR, _C_I32_PTR, _C_DBL_PTR, _C_DBL_PTR,
+    ]
 
     _LIB_CACHE = lib
     return lib
@@ -239,6 +240,10 @@ class _MGLevel:
     bsr_indptr: np.ndarray | None = None
     bsr_indices: np.ndarray | None = None
     bsr_data: np.ndarray | None = None
+    bsr_dst_idx: np.ndarray | None = None
+    bsr_src_idx: np.ndarray | None = None
+    bsr_csr_all_valid: bool = False
+    bsr_csr_nnz: int = -1
     P: sparse.csr_matrix | None = None       # prolongation to this level from the next one
 
 
@@ -363,14 +368,47 @@ class MGCGSolver:
                 lvl.K_bc = K_bc_csr
                 lvl.coarse_lu = spla.splu(K_bc_csr.tocsc())
                 break
-            K_bc_bsr = K_bc_csr.tobsr(blocksize=(3, 3))
-            K_bc_bsr.sort_indices()
-            lvl.K_bc = K_bc_bsr
-            lvl.bsr_indptr = np.ascontiguousarray(K_bc_bsr.indptr, dtype=np.int32)
-            lvl.bsr_indices = np.ascontiguousarray(K_bc_bsr.indices, dtype=np.int32)
-            lvl.bsr_data = np.ascontiguousarray(K_bc_bsr.data, dtype=np.float64)
-            dinv_blk = get_block_diag(K_bc_bsr, blocksize=3, inv_flag=True)
-            lvl.d_inv = np.ascontiguousarray(dinv_blk, dtype=np.float64).ravel()
+            if not K_bc_csr.has_canonical_format:
+                K_bc_csr = K_bc_csr.copy()
+                K_bc_csr.sum_duplicates()
+                K_bc_csr.sort_indices()
+            if lvl.bsr_src_idx is None or K_bc_csr.nnz != lvl.bsr_csr_nnz:
+                probe = sparse.csr_matrix(
+                    (np.arange(1, K_bc_csr.nnz + 1, dtype=np.float64), K_bc_csr.indices, K_bc_csr.indptr),
+                    shape=K_bc_csr.shape,
+                )
+                probe_bsr = probe.tobsr(blocksize=(3, 3))
+                probe_bsr.sort_indices()
+                lvl.bsr_indptr = np.ascontiguousarray(probe_bsr.indptr, dtype=np.int32)
+                lvl.bsr_indices = np.ascontiguousarray(probe_bsr.indices, dtype=np.int32)
+                raw_map = np.rint(probe_bsr.data.ravel()).astype(np.int32) - 1
+                lvl.bsr_csr_nnz = K_bc_csr.nnz
+                lvl.bsr_data = np.zeros(raw_map.size, dtype=np.float64)
+                lvl.bsr_csr_all_valid = bool(np.all(raw_map >= 0))
+                if lvl.bsr_csr_all_valid:
+                    lvl.bsr_dst_idx = None
+                    lvl.bsr_src_idx = np.ascontiguousarray(raw_map, dtype=np.int32)
+                else:
+                    valid = raw_map >= 0
+                    lvl.bsr_dst_idx = np.ascontiguousarray(np.flatnonzero(valid), dtype=np.int32)
+                    lvl.bsr_src_idx = np.ascontiguousarray(raw_map[valid], dtype=np.int32)
+                lvl.K_bc = sparse.bsr_matrix(
+                    (lvl.bsr_data.reshape(-1, 3, 3), lvl.bsr_indices, lvl.bsr_indptr),
+                    shape=K_bc_csr.shape,
+                    copy=False,
+                )
+            if lvl.bsr_csr_all_valid:
+                np.take(K_bc_csr.data, lvl.bsr_src_idx, out=lvl.bsr_data)
+            else:
+                lvl.bsr_data.fill(0.0)
+                lvl.bsr_data[lvl.bsr_dst_idx] = K_bc_csr.data[lvl.bsr_src_idx]
+            self.lib.c3d8_bsr3_diag_inv(
+                lvl.grid.n_nodes,
+                _i32ptr(lvl.bsr_indptr),
+                _i32ptr(lvl.bsr_indices),
+                _dptr(lvl.bsr_data),
+                _dptr(lvl.d_inv),
+            )
             K = (lvl.P.T @ K @ lvl.P).tocsr()
 
     def _v_cycle_sparse(self, lvl_idx: int, b: np.ndarray, x: np.ndarray) -> None:

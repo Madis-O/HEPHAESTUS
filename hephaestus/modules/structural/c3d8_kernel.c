@@ -131,6 +131,46 @@ HEPH_EXPORT void c3d8_matvec(
     }
 }
 
+static inline void invert_3x3_masked(double *m, uint8_t f0, uint8_t f1, uint8_t f2) {
+    if (!f0 && !f1 && !f2) {
+        for (int k = 0; k < 9; ++k) m[k] = 0.0;
+        return;
+    }
+    if (!f0) { m[0] = 1.0; m[1] = 0.0; m[2] = 0.0; m[3] = 0.0; m[6] = 0.0; }
+    if (!f1) { m[4] = 1.0; m[1] = 0.0; m[3] = 0.0; m[5] = 0.0; m[7] = 0.0; }
+    if (!f2) { m[8] = 1.0; m[2] = 0.0; m[5] = 0.0; m[6] = 0.0; m[7] = 0.0; }
+
+    const double a00 = m[0], a01 = m[1], a02 = m[2];
+    const double a10 = m[3], a11 = m[4], a12 = m[5];
+    const double a20 = m[6], a21 = m[7], a22 = m[8];
+
+    const double c00 =  (a11 * a22 - a12 * a21);
+    const double c01 = -(a10 * a22 - a12 * a20);
+    const double c02 =  (a10 * a21 - a11 * a20);
+    const double c10 = -(a01 * a22 - a02 * a21);
+    const double c11 =  (a00 * a22 - a02 * a20);
+    const double c12 = -(a00 * a21 - a01 * a20);
+    const double c20 =  (a01 * a12 - a02 * a11);
+    const double c21 = -(a00 * a12 - a02 * a10);
+    const double c22 =  (a00 * a11 - a01 * a10);
+
+    const double det = a00 * c00 + a01 * c01 + a02 * c02;
+    if (det <= 0.0) {
+        for (int k = 0; k < 9; ++k) m[k] = 0.0;
+        return;
+    }
+    const double inv_det = 1.0 / det;
+    m[0] = f0 ? c00 * inv_det : 0.0;
+    m[1] = (f0 && f1) ? c10 * inv_det : 0.0;
+    m[2] = (f0 && f2) ? c20 * inv_det : 0.0;
+    m[3] = (f1 && f0) ? c01 * inv_det : 0.0;
+    m[4] = f1 ? c11 * inv_det : 0.0;
+    m[5] = (f1 && f2) ? c21 * inv_det : 0.0;
+    m[6] = (f2 && f0) ? c02 * inv_det : 0.0;
+    m[7] = (f2 && f1) ? c12 * inv_det : 0.0;
+    m[8] = f2 ? c22 * inv_det : 0.0;
+}
+
 HEPH_EXPORT void c3d8_block_diag_inv(
     int nx, int ny, int nz,
     const double *HEPH_RESTRICT ke_unit,
@@ -194,48 +234,12 @@ HEPH_EXPORT void c3d8_block_diag_inv(
         #pragma omp for schedule(static)
         for (nid = 0; nid < n_nodes; ++nid) {
             const int dbase = 3 * nid;
-            double *m = d_inv + 9 * nid;
-            const uint8_t f0 = free_mask[dbase + 0];
-            const uint8_t f1 = free_mask[dbase + 1];
-            const uint8_t f2 = free_mask[dbase + 2];
-
-            if (!f0 && !f1 && !f2) {
-                for (int k = 0; k < 9; ++k) m[k] = 0.0;
-                continue;
-            }
-            if (!f0) { m[0] = 1.0; m[1] = 0.0; m[2] = 0.0; m[3] = 0.0; m[6] = 0.0; }
-            if (!f1) { m[4] = 1.0; m[1] = 0.0; m[3] = 0.0; m[5] = 0.0; m[7] = 0.0; }
-            if (!f2) { m[8] = 1.0; m[2] = 0.0; m[5] = 0.0; m[6] = 0.0; m[7] = 0.0; }
-
-            const double a00 = m[0], a01 = m[1], a02 = m[2];
-            const double a10 = m[3], a11 = m[4], a12 = m[5];
-            const double a20 = m[6], a21 = m[7], a22 = m[8];
-
-            const double c00 =  (a11 * a22 - a12 * a21);
-            const double c01 = -(a10 * a22 - a12 * a20);
-            const double c02 =  (a10 * a21 - a11 * a20);
-            const double c10 = -(a01 * a22 - a02 * a21);
-            const double c11 =  (a00 * a22 - a02 * a20);
-            const double c12 = -(a00 * a21 - a01 * a20);
-            const double c20 =  (a01 * a12 - a02 * a11);
-            const double c21 = -(a00 * a12 - a02 * a10);
-            const double c22 =  (a00 * a11 - a01 * a10);
-
-            const double det = a00 * c00 + a01 * c01 + a02 * c02;
-            if (det <= 0.0) {
-                for (int k = 0; k < 9; ++k) m[k] = 0.0;
-                continue;
-            }
-            const double inv_det = 1.0 / det;
-            m[0] = f0 ? c00 * inv_det : 0.0;
-            m[1] = (f0 && f1) ? c10 * inv_det : 0.0;
-            m[2] = (f0 && f2) ? c20 * inv_det : 0.0;
-            m[3] = (f1 && f0) ? c01 * inv_det : 0.0;
-            m[4] = f1 ? c11 * inv_det : 0.0;
-            m[5] = (f1 && f2) ? c21 * inv_det : 0.0;
-            m[6] = (f2 && f0) ? c02 * inv_det : 0.0;
-            m[7] = (f2 && f1) ? c12 * inv_det : 0.0;
-            m[8] = f2 ? c22 * inv_det : 0.0;
+            invert_3x3_masked(
+                d_inv + 9 * nid,
+                free_mask[dbase + 0],
+                free_mask[dbase + 1],
+                free_mask[dbase + 2]
+            );
         }
     }
 }
@@ -530,5 +534,34 @@ HEPH_EXPORT void c3d8_bsr3_smooth(
                 x[i] += tmp_r[i];
             }
         }
+    }
+}
+
+HEPH_EXPORT void c3d8_bsr3_diag_inv(
+    int n_nodes,
+    const int32_t *HEPH_RESTRICT indptr,
+    const int32_t *HEPH_RESTRICT indices,
+    const double *HEPH_RESTRICT data,
+    double *HEPH_RESTRICT d_inv
+) {
+    int nid;
+    #pragma omp parallel for schedule(static)
+    for (nid = 0; nid < n_nodes; ++nid) {
+        double *m = d_inv + 9 * nid;
+        const int32_t k0 = indptr[nid];
+        const int32_t k1 = indptr[nid + 1];
+        const double *blk = NULL;
+        for (int32_t k = k0; k < k1; ++k) {
+            if (indices[k] == nid) {
+                blk = data + (size_t)k * 9;
+                break;
+            }
+        }
+        if (blk == NULL) {
+            for (int j = 0; j < 9; ++j) m[j] = 0.0;
+            continue;
+        }
+        for (int j = 0; j < 9; ++j) m[j] = blk[j];
+        invert_3x3_masked(m, 1, 1, 1);
     }
 }
