@@ -283,6 +283,45 @@ def _check_connectivity_and_prune(
     return rho_phys, int(n_comp), n_detached
 
 
+def _prune_tiny_am_overhang_dust(
+    rho_phys: np.ndarray, grid: VoxelGrid, build_axis: str, passive_solid: np.ndarray
+) -> np.ndarray:
+    """Drop isolated non-passive solid voxels unsupported on 45-deg build layers."""
+    axis_map = {"x": 0, "y": 1, "z": 2}
+    axis_idx = axis_map[build_axis[1]]
+    flip_dir = build_axis[0] == "-"
+
+    def to_lay(arr_flat: np.ndarray) -> np.ndarray:
+        arr_3d = np.reshape(arr_flat, (grid.nx, grid.ny, grid.nz), order="F")
+        lay = np.moveaxis(arr_3d, axis_idx, 0)
+        return lay[::-1, :, :] if flip_dir else lay
+
+    def to_flat(lay: np.ndarray) -> np.ndarray:
+        unflipped = lay[::-1, :, :] if flip_dir else lay
+        return np.ascontiguousarray(np.moveaxis(unflipped, 0, axis_idx).reshape(-1, order="F"))
+
+    solid = to_lay(rho_phys >= 0.5).copy()
+    ps_lay = to_lay(passive_solid)
+    for k in range(1, solid.shape[0]):
+        pad = np.pad(solid[k - 1], 1, mode="constant", constant_values=False)
+        supported = (
+            pad[1:-1, 1:-1]
+            | pad[:-2, 1:-1]
+            | pad[2:, 1:-1]
+            | pad[1:-1, :-2]
+            | pad[1:-1, 2:]
+        )
+        drop = solid[k] & (~supported) & (~ps_lay[k])
+        if np.any(drop):
+            solid[k, drop] = False
+    drop_flat = (rho_phys >= 0.5) & (~to_flat(solid)) & (~passive_solid)
+    if np.any(drop_flat):
+        rho_out = rho_phys.copy()
+        rho_out[drop_flat] = 0.0
+        return rho_out
+    return rho_phys
+
+
 def run_simp(
     spec: Spec,
     optimizer: OCOptimizer | None = None,
@@ -681,6 +720,16 @@ def run_simp(
     unsupported_oh: int | None = None
     if opt_cfg.am_overhang_axis is not None:
         unsupported_oh, _ = audit_overhang_45deg(rho_phys, grid, opt_cfg.am_overhang_axis)
+        dust_limit = max(2, int(0.005 * max(int(np.sum(rho_phys >= 0.5)), 1)))
+        if 0 < unsupported_oh <= dust_limit:
+            rho_phys = _prune_tiny_am_overhang_dust(
+                rho_phys, grid, opt_cfg.am_overhang_axis, passive_solid
+            )
+            rho_phys, n_comp, pruned_more = _check_connectivity_and_prune(
+                rho_phys, grid, clamp_elems, load_elems
+            )
+            pruned_dust += pruned_more
+            unsupported_oh, _ = audit_overhang_45deg(rho_phys, grid, opt_cfg.am_overhang_axis)
         if unsupported_oh > 0:
             raise OptimizationError(
                 f"AM 45-deg overhang audit failed: {unsupported_oh} unsupported voxels on {opt_cfg.am_overhang_axis}"

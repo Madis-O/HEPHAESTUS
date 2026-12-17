@@ -93,8 +93,10 @@ def prolongation(fine_dims: tuple[int, int, int], stride: tuple[int, int, int]) 
     return sparse.kron(p_node, sparse.identity(3, format="csr"), format="csr")
 
 
-def build_bc_mask(K: sparse.csr_matrix, free_mask: np.ndarray) -> tuple[np.ndarray, np.ndarray, int, bool]:
-    """Precompute (zero_idx, diag_idx, nnz, all_clamped_on_diag) for repeated with_bcs calls."""
+def build_bc_mask(
+    K: sparse.csr_matrix, free_mask: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, bool]:
+    """Precompute (zero_idx, diag_idx, indptr, indices, all_clamped_on_diag) for repeated with_bcs calls."""
     free = np.asarray(free_mask, dtype=np.bool_)
     n_dof = int(K.shape[0])
     rows = np.repeat(np.arange(n_dof, dtype=K.indices.dtype), np.diff(K.indptr))
@@ -103,13 +105,13 @@ def build_bc_mask(K: sparse.csr_matrix, free_mask: np.ndarray) -> tuple[np.ndarr
     zero_idx = np.flatnonzero(clamped[rows] | clamped[cols]).astype(np.int32, copy=False)
     diag_idx = np.flatnonzero((rows == cols) & clamped[rows]).astype(np.int32, copy=False)
     all_on_diag = int(diag_idx.size) == int(np.sum(clamped))
-    return zero_idx, diag_idx, int(K.nnz), all_on_diag
+    return zero_idx, diag_idx, K.indptr, K.indices, all_on_diag
 
 
 def with_bcs(
     K: sparse.csr_matrix,
     free_mask: np.ndarray,
-    bc_mask: tuple[np.ndarray, np.ndarray, int, bool] | None = None,
+    bc_mask: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, bool] | None = None,
 ) -> sparse.csr_matrix:
     """zero clamped rows/cols, 1 on their diagonal so the level stays SPD and block-aligned"""
     if not K.has_canonical_format:
@@ -117,8 +119,13 @@ def with_bcs(
         K.sum_duplicates()
         K.sort_indices()
     if bc_mask is not None:
-        zero_idx, diag_idx, expected_nnz, all_on_diag = bc_mask
-        if all_on_diag and K.nnz == expected_nnz:
+        zero_idx, diag_idx, c_indptr, c_indices, all_on_diag = bc_mask
+        same_struct = (K.indptr is c_indptr and K.indices is c_indices) or (
+            K.nnz == c_indices.size
+            and np.array_equal(K.indptr, c_indptr)
+            and np.array_equal(K.indices, c_indices)
+        )
+        if all_on_diag and same_struct:
             data = K.data.copy()
             data[zero_idx] = 0.0
             data[diag_idx] = 1.0

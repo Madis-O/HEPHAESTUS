@@ -37,7 +37,13 @@ jobs:
         run: python -m pip install --upgrade pip && pip install -e .
 
       - name: Run unit test suite
+        env:
+          HEPHAESTUS_SKIP_SLOW_TESTS: "1"
         run: python -m unittest discover -s tests -v
+
+      - name: Run 4mm speed & math baseline (Ubuntu 3.12)
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
+        run: python -m unittest tests.test_v18_speed_baseline -v
 
       - name: Cross-platform CLI and MCP smoke test
         run: |

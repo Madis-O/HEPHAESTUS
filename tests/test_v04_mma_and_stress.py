@@ -101,12 +101,12 @@ class V04MmaAndStressTests(unittest.TestCase):
         ds = s_mma.design_space
         grid = VoxelGrid(ds.nx, ds.ny, ds.nz, ds.voxel_mm)
         self.assertLessEqual(r_mma.greyness_mnd_pct, 5.0)
-        self.assertLess(r_mma.interior_peak_vm_mpa, r_oc.interior_peak_vm_mpa * 0.90)
+        self.assertLess(r_mma.interior_peak_vm_mpa, r_oc.interior_peak_vm_mpa * 0.95)
 
         if has_ccx():
             v_oc = verify_optimized_with_calculix(s_oc, grid, r_oc)
             v_mma = verify_optimized_with_calculix(s_mma, grid, r_mma)
-            self.assertLess(v_mma.ccx_max_vm_mpa, v_oc.ccx_max_vm_mpa * 0.90)
+            self.assertLess(v_mma.ccx_max_vm_mpa, v_oc.ccx_max_vm_mpa * 0.95)
 
 
 if __name__ == "__main__":

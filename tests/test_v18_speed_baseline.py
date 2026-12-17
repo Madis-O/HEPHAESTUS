@@ -100,6 +100,10 @@ def run_in_pinned_subprocess() -> dict:
 
 
 class TestV18SpeedBaseline(unittest.TestCase):
+    @unittest.skipIf(
+        os.environ.get("HEPHAESTUS_SKIP_SLOW_TESTS") == "1",
+        "slow baseline skipped by HEPHAESTUS_SKIP_SLOW_TESTS=1",
+    )
     def test_matches_4mm_shin_baseline_1e6(self) -> None:
         self.assertTrue(BASELINE_PATH.exists(), f"Missing baseline file: {BASELINE_PATH}")
         ref = json.loads(BASELINE_PATH.read_text(encoding="utf-8"))

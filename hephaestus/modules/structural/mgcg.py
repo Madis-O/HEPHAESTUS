@@ -261,6 +261,16 @@ def _i32ptr(arr: np.ndarray):
     return arr.ctypes.data_as(_C_I32_PTR)
 
 
+def _csr_struct_matches(
+    K: sparse.csr_matrix, indptr: np.ndarray | None, indices: np.ndarray | None
+) -> bool:
+    if indptr is None or indices is None:
+        return False
+    if K.indptr is indptr and K.indices is indices:
+        return True
+    return K.nnz == indices.size and np.array_equal(K.indptr, indptr) and np.array_equal(K.indices, indices)
+
+
 @dataclass
 class _MGLevel:
     grid: VoxelGrid
@@ -282,10 +292,12 @@ class _MGLevel:
     bsr_src_idx: np.ndarray | None = None
     bsr_csr_all_valid: bool = False
     bsr_csr_nnz: int = -1
+    bsr_csr_indptr: np.ndarray | None = None
+    bsr_csr_indices: np.ndarray | None = None
     P: sparse.csr_matrix | None = None       # prolongation to this level from the next one
     PT: sparse.csr_matrix | None = None      # cached transpose P^T in CSR for prepare()
     ke_wh8: np.ndarray | None = None         # precomputed 8x(3x3) Walsh-Hadamard blocks (72 doubles)
-    bc_mask: tuple[np.ndarray, np.ndarray, int, bool] | None = None  # cached with_bcs indices
+    bc_mask: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, bool] | None = None  # cached with_bcs indices
 
 
 class MGCGSolver:
@@ -418,14 +430,14 @@ class MGCGSolver:
                 K = K.copy()
                 K.sum_duplicates()
                 K.sort_indices()
-            if lvl.bc_mask is None or K.nnz != lvl.bc_mask[2]:
+            if lvl.bc_mask is None or not _csr_struct_matches(K, lvl.bc_mask[2], lvl.bc_mask[3]):
                 lvl.bc_mask = galerkin.build_bc_mask(K, lvl.free_mask)
             K_bc_csr = galerkin.with_bcs(K, lvl.free_mask, bc_mask=lvl.bc_mask)
             if lvl.stride_to_next is None:
                 lvl.K_bc = K_bc_csr
                 lvl.coarse_lu = spla.splu(K_bc_csr.tocsc())
                 break
-            if lvl.bsr_src_idx is None or K_bc_csr.nnz != lvl.bsr_csr_nnz:
+            if lvl.bsr_src_idx is None or not _csr_struct_matches(K_bc_csr, lvl.bsr_csr_indptr, lvl.bsr_csr_indices):
                 probe = sparse.csr_matrix(
                     (np.arange(1, K_bc_csr.nnz + 1, dtype=np.float64), K_bc_csr.indices, K_bc_csr.indptr),
                     shape=K_bc_csr.shape,
@@ -436,6 +448,8 @@ class MGCGSolver:
                 lvl.bsr_indices = np.ascontiguousarray(probe_bsr.indices, dtype=np.int32)
                 raw_map = np.rint(probe_bsr.data.ravel()).astype(np.int32) - 1
                 lvl.bsr_csr_nnz = K_bc_csr.nnz
+                lvl.bsr_csr_indptr = K_bc_csr.indptr
+                lvl.bsr_csr_indices = K_bc_csr.indices
                 lvl.bsr_data = np.zeros(raw_map.size, dtype=np.float64)
                 lvl.bsr_csr_all_valid = bool(np.all(raw_map >= 0))
                 if lvl.bsr_csr_all_valid:
