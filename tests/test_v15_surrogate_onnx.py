@@ -246,3 +246,56 @@ max_volume_drift_pct = 2.0
         self.assertEqual(res.n_components, 1)
         self.assertLessEqual(res.greyness_mnd_pct, 5.0)
         _ = flat_to_channel_first
+
+    def test_warm_start_repairs_disconnected_anchor_island_and_vf(self) -> None:
+        from hephaestus.core.grid import VoxelGrid
+        from hephaestus.modules.structural.filter import DensityFilter
+        from hephaestus.surrogate.infer import (
+            _check_well_conditioned_topology,
+            _ensure_connected_warm_start,
+            _project_design,
+        )
+
+        grid = VoxelGrid(20, 8, 8, 2.0)
+        dens_filter = DensityFilter(grid, 4.0)
+        passive_void = np.zeros(grid.n_elem, dtype=bool)
+        # Put a void obstacle in the middle so Dijkstra must route around it
+        c = grid.elem_centers
+        passive_void[(c[:, 0] >= 18.0) & (c[:, 0] <= 22.0) & (c[:, 1] <= 8.0)] = True
+
+        clamp_elems = grid.face_elements("x_min")
+        load_elems = grid.face_elements("x_max")
+        passive_solid = np.zeros(grid.n_elem, dtype=bool)
+        passive_solid[clamp_elems] = True
+        passive_solid[load_elems] = True
+
+        # Broken ML prediction: dense near clamp + disconnected blob at x_max + isolated island in top corner
+        rho_ml = np.full(grid.n_elem, 0.02, dtype=np.float64)
+        rho_ml[(c[:, 0] <= 8.0)] = 0.92
+        rho_ml[(c[:, 0] >= 32.0)] = 0.92
+        rho_ml[(c[:, 0] >= 18.0) & (c[:, 0] <= 22.0) & (c[:, 1] >= 12.0) & (c[:, 2] >= 12.0)] = 0.95  # floating speck
+        rho_ml[passive_void] = 0.0
+        rho_tri = rho_ml.copy()
+
+        target_vf = 0.30
+        rho_design, path = _ensure_connected_warm_start(
+            rho_ml=rho_ml,
+            rho_tri=rho_tri,
+            dens_filter=dens_filter,
+            grid=grid,
+            clamp_elems=clamp_elems,
+            load_elems=load_elems,
+            target_vf=target_vf,
+            passive_void=passive_void,
+            passive_solid=passive_solid,
+            r_min_voxels=1.5,
+        )
+        self.assertEqual(path, "onnx")
+        rho_phys = _project_design(rho_design, dens_filter, passive_void, passive_solid, beta=16.0, eta=0.5)
+        ok, detached = _check_well_conditioned_topology(
+            rho_phys, grid, clamp_elems, load_elems, passive_solid, thresh=0.45
+        )
+        self.assertTrue(ok)
+        self.assertEqual(int(np.sum(detached)), 0)
+        self.assertLess(abs(float(np.mean(rho_phys)) - target_vf), 0.015)
+        np.testing.assert_array_equal(rho_phys[passive_void], 0.0)

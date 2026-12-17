@@ -3,18 +3,21 @@
 
 from __future__ import annotations
 
+import math
 import os
 from pathlib import Path
 import sys
 from typing import Any, Sequence
 
 import numpy as np
+from scipy import sparse
 from scipy.ndimage import label
+from scipy.sparse.csgraph import dijkstra
 
 from hephaestus.core.grid import VoxelGrid
 from hephaestus.core.spec import Spec
 from hephaestus.modules.structural.filter import DensityFilter, heaviside_project
-from hephaestus.modules.structural.simp import SimpResult, _build_passive_masks
+from hephaestus.modules.structural.simp import SimpResult, _build_passive_masks, _symmetrize
 from hephaestus.surrogate.features import (
     DEFAULT_TILE_SIZE,
     build_fine_input_tensor,
@@ -191,6 +194,248 @@ def _preinvert_filter_and_project(
     return rho, rho_phys
 
 
+def _project_design(
+    rho_design: np.ndarray,
+    dens_filter: DensityFilter,
+    passive_void: np.ndarray,
+    passive_solid: np.ndarray,
+    beta: float = 16.0,
+    eta: float = 0.5,
+) -> np.ndarray:
+    """Apply DensityFilter + Heaviside(beta) and clamp passive void/solid masks."""
+    rho_tilde = dens_filter.apply(rho_design)
+    rho_phys, _ = heaviside_project(rho_tilde, beta, eta)
+    if np.any(passive_void):
+        rho_phys[passive_void] = 0.0
+    if np.any(passive_solid):
+        rho_phys[passive_solid] = 1.0
+    return rho_phys
+
+
+def _match_projected_volume_fraction(
+    rho_design: np.ndarray,
+    dens_filter: DensityFilter,
+    target_vf: float,
+    passive_void: np.ndarray,
+    passive_solid: np.ndarray,
+    locked_zero: np.ndarray | None = None,
+    beta: float = 16.0,
+    eta: float = 0.5,
+    n_bisect: int = 16,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Calibrate free-voxel design logits so post-filter/Heaviside vf_phys matches target_vf."""
+    base = np.clip(np.asarray(rho_design, dtype=np.float64), 0.0, 1.0).copy()
+    zero_mask = passive_void if locked_zero is None else (passive_void | locked_zero)
+    if np.any(zero_mask):
+        base[zero_mask] = 0.0
+    if np.any(passive_solid):
+        base[passive_solid] = 1.0
+
+    rho_phys = _project_design(base, dens_filter, passive_void, passive_solid, beta=beta, eta=eta)
+    free = (~zero_mask) & (~passive_solid)
+    if not np.any(free):
+        return base, rho_phys
+
+    vf_min = float(np.mean(passive_solid))
+    vf_max = 1.0 - float(np.mean(zero_mask))
+    target = float(np.clip(target_vf, vf_min + 1e-4, max(vf_min + 1e-4, vf_max - 1e-4)))
+    if abs(float(np.mean(rho_phys)) - target) <= 5e-4:
+        return base, rho_phys
+
+    p = np.clip(base[free], 1e-4, 1.0 - 1e-4)
+    logits = np.log(p / (1.0 - p))
+    lo, hi = -14.0, 14.0
+    trial = base.copy()
+    for _ in range(int(n_bisect)):
+        mid = 0.5 * (lo + hi)
+        trial[free] = 1.0 / (1.0 + np.exp(-np.clip(logits + mid, -40.0, 40.0)))
+        trial_phys = _project_design(trial, dens_filter, passive_void, passive_solid, beta=beta, eta=eta)
+        if float(np.mean(trial_phys)) < target:
+            lo = mid
+        else:
+            hi = mid
+
+    shift = 0.5 * (lo + hi)
+    out = base.copy()
+    out[free] = 1.0 / (1.0 + np.exp(-np.clip(logits + shift, -40.0, 40.0)))
+    out_phys = _project_design(out, dens_filter, passive_void, passive_solid, beta=beta, eta=eta)
+    return out, out_phys
+
+
+def _bridge_disconnected_anchors(
+    rho_design: np.ndarray,
+    rho_ml: np.ndarray,
+    rho_phys: np.ndarray,
+    grid: VoxelGrid,
+    clamp_elems: np.ndarray,
+    load_elems: np.ndarray,
+    passive_solid: np.ndarray,
+    passive_void: np.ndarray,
+    r_min_voxels: float,
+) -> tuple[np.ndarray, int]:
+    """Force minimal surrogate-guided solid paths connecting every anchor/load to the main component."""
+    shape = (grid.nx, grid.ny, grid.nz)
+    labeled_3d, n_comp = label((rho_phys >= 0.45).reshape(shape, order="F"))
+    labeled = labeled_3d.reshape(-1, order="F")
+    if n_comp <= 0:
+        return rho_design, 0
+
+    if clamp_elems.size > 0:
+        clamp_lbls = [int(lbl) for lbl in np.unique(labeled[clamp_elems]) if lbl > 0]
+    else:
+        counts = np.bincount(labeled)
+        counts[0] = 0
+        clamp_lbls = [int(np.argmax(counts))] if counts.size > 1 and counts.max() > 0 else []
+    if not clamp_lbls:
+        return rho_design, 0
+
+    # Anchor on the largest clamp component so even multi-part clamps merge cleanly
+    comp_sizes = np.bincount(labeled)
+    main_lbl = max(clamp_lbls, key=lambda lbl: int(comp_sizes[lbl]))
+
+    target_lbls: set[int] = set()
+    for arr in (clamp_elems, load_elems, np.flatnonzero(passive_solid)):
+        if arr.size > 0:
+            for lbl in np.unique(labeled[arr]):
+                ilbl = int(lbl)
+                if ilbl > 0 and ilbl != main_lbl:
+                    target_lbls.add(ilbl)
+
+    if not target_lbls:
+        return rho_design, 0
+
+    walkable = ~passive_void
+    seeds = np.flatnonzero((labeled == main_lbl) & walkable)
+    if seeds.size == 0:
+        return rho_design, 0
+
+    # Directed 6-neighbor grid over ~passive_void, cheap inside existing solid and following high rho_ml
+    idx = np.arange(grid.n_elem, dtype=np.int32).reshape(shape, order="F")
+    step_cost = np.where(rho_phys >= 0.45, 0.05, 1.0 + 4.0 * (1.0 - np.clip(rho_ml, 0.0, 1.0)))
+    rows_l: list[np.ndarray] = []
+    cols_l: list[np.ndarray] = []
+    weights_l: list[np.ndarray] = []
+    for sl_a, sl_b in (
+        ((slice(0, -1), slice(None), slice(None)), (slice(1, None), slice(None), slice(None))),
+        ((slice(None), slice(0, -1), slice(None)), (slice(None), slice(1, None), slice(None))),
+        ((slice(None), slice(None), slice(0, -1)), (slice(None), slice(None), slice(1, None))),
+    ):
+        a = idx[sl_a].ravel()
+        b = idx[sl_b].ravel()
+        both = walkable[a] & walkable[b]
+        a = a[both]
+        b = b[both]
+        rows_l.extend([a, b])
+        cols_l.extend([b, a])
+        weights_l.extend([step_cost[b].astype(np.float32), step_cost[a].astype(np.float32)])
+
+    graph = sparse.csr_matrix(
+        (np.concatenate(weights_l), (np.concatenate(rows_l), np.concatenate(cols_l))),
+        shape=(grid.n_elem, grid.n_elem),
+    )
+    dist, pred, _ = dijkstra(graph, directed=True, indices=seeds, min_only=True, return_predecessors=True)
+
+    path_vox: list[int] = []
+    n_bridges = 0
+    for lbl in sorted(target_lbls):
+        cand = np.flatnonzero((labeled == lbl) & walkable)
+        if cand.size == 0:
+            continue
+        best = int(cand[int(np.argmin(dist[cand]))])
+        if not np.isfinite(dist[best]):
+            continue
+        cur = best
+        while cur >= 0 and labeled[cur] != main_lbl:
+            path_vox.append(cur)
+            nxt = int(pred[cur])
+            if nxt == cur:
+                break
+            cur = nxt
+        if cur >= 0:
+            path_vox.append(cur)
+        n_bridges += 1
+
+    if n_bridges == 0 or not path_vox:
+        return rho_design, 0
+
+    # Thicken shortest path to ~0.9 * filter radius so DensityFilter + Heaviside(16) cannot pinch it
+    rad = max(1, int(math.ceil(0.9 * max(1.0, float(r_min_voxels)))))
+    r2 = float(max(rad * rad, 2))
+    offsets: list[tuple[int, int, int]] = [
+        (dx, dy, dz)
+        for dx in range(-rad, rad + 1)
+        for dy in range(-rad, rad + 1)
+        for dz in range(-rad, rad + 1)
+        if (dx * dx + dy * dy + dz * dz) <= r2
+    ]
+    bridge_3d = np.zeros(shape, dtype=bool)
+    ijk = grid.elem_ijk[np.unique(np.asarray(path_vox, dtype=np.int64))]
+    for dx, dy, dz in offsets:
+        px = ijk[:, 0] + dx
+        py = ijk[:, 1] + dy
+        pz = ijk[:, 2] + dz
+        in_b = (px >= 0) & (px < grid.nx) & (py >= 0) & (py < grid.ny) & (pz >= 0) & (pz < grid.nz)
+        bridge_3d[px[in_b], py[in_b], pz[in_b]] = True
+
+    bridge_flat = bridge_3d.reshape(-1, order="F") & walkable
+    repaired = rho_design.copy()
+    repaired[bridge_flat] = 1.0
+    return repaired, n_bridges
+
+
+def _prune_floating_islands(
+    rho_design: np.ndarray,
+    rho_phys: np.ndarray,
+    grid: VoxelGrid,
+    clamp_elems: np.ndarray,
+    passive_solid: np.ndarray,
+    passive_void: np.ndarray,
+    dens_filter: DensityFilter,
+    locked_zero: np.ndarray,
+    beta: float = 16.0,
+    max_passes: int = 5,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
+    """Keep only the main clamp component (or largest if no clamp) and zero all floating islands."""
+    shape = (grid.nx, grid.ny, grid.nz)
+    out = rho_design.copy()
+    phys = rho_phys.copy()
+    locked = locked_zero.copy()
+    total_pruned = 0
+
+    for p_idx in range(int(max_passes)):
+        labeled = label((phys >= 0.25).reshape(shape, order="F"))[0].reshape(-1, order="F")
+        if clamp_elems.size > 0:
+            keep_lbls = [int(lbl) for lbl in np.unique(labeled[clamp_elems]) if lbl > 0]
+        else:
+            counts = np.bincount(labeled)
+            counts[0] = 0
+            keep_lbls = [int(np.argmax(counts))] if counts.size > 1 and counts.max() > 0 else []
+        if not keep_lbls:
+            break
+        detached = (labeled > 0) & (~np.isin(labeled, keep_lbls)) & (~passive_solid)
+        n_det = int(np.sum(detached))
+        if n_det == 0:
+            break
+        total_pruned += n_det
+        locked |= detached
+        out[locked] = 0.0
+        # On repeated filter-bleed passes, dampen the immediate non-passive 6-ring around persistent specks
+        if p_idx >= 1:
+            det_3d = detached.reshape(shape, order="F")
+            ring_3d = det_3d.copy()
+            ring_3d[:-1, :, :] |= det_3d[1:, :, :]
+            ring_3d[1:, :, :] |= det_3d[:-1, :, :]
+            ring_3d[:, :-1, :] |= det_3d[:, 1:, :]
+            ring_3d[:, 1:, :] |= det_3d[:, :-1, :]
+            ring_3d[:, :, :-1] |= det_3d[:, :, 1:]
+            ring_3d[:, :, 1:] |= det_3d[:, :, :-1]
+            ring_flat = ring_3d.reshape(-1, order="F") & (~passive_solid) & (~passive_void)
+            out[ring_flat] *= 0.25
+        phys = _project_design(out, dens_filter, passive_void, passive_solid, beta=beta, eta=0.5)
+
+    return out, phys, locked, total_pruned
+
+
 def _ensure_connected_warm_start(
     rho_ml: np.ndarray,
     rho_tri: np.ndarray,
@@ -201,54 +446,90 @@ def _ensure_connected_warm_start(
     target_vf: float,
     passive_void: np.ndarray,
     passive_solid: np.ndarray,
+    r_min_voxels: float = 2.0,
+    symmetry: tuple[str, ...] = (),
 ) -> tuple[np.ndarray, str]:
-    """Calibrate volume, pre-invert filter/projection, prune floating islands, and verify connectivity."""
+    """Repair disconnected anchors, prune floating islands, calibrate post-projection volume, and verify."""
+    ml_c = np.clip(rho_ml, 0.0, 1.0)
+    tri_c = np.clip(rho_tri, 0.0, 1.0)
+    if symmetry:
+        ml_c = _symmetrize(ml_c, grid, symmetry)
+        tri_c = _symmetrize(tri_c, grid, symmetry)
+
     candidates: list[tuple[str, np.ndarray]] = [
-        ("onnx", _match_volume_fraction(rho_ml, target_vf, passive_void, passive_solid))
+        ("onnx", ml_c),
+        ("onnx+tri(alpha=0.50)", 0.50 * ml_c + 0.50 * tri_c),
+        ("onnx+tri(alpha=0.25)", 0.25 * ml_c + 0.75 * tri_c),
     ]
-    for alpha in (0.5, 0.75, 1.0):
-        candidates.append(
-            (
-                f"onnx+tri(alpha={alpha:.2f})",
-                _match_volume_fraction(
-                    np.maximum(rho_ml, alpha * rho_tri),
-                    target_vf,
-                    passive_void,
-                    passive_solid,
-                ),
-            )
-        )
 
     last_ok = False
     last_det = 0
     last_vf = 0.0
-    for label_name, cand_target in candidates:
-        rho_design, rho_phys = _preinvert_filter_and_project(
-            cand_target, dens_filter, passive_void, passive_solid, beta=16.0, n_iters=4
+    for label_name, cand_raw in candidates:
+        # Blend once with filtered field to strip 1-voxel staircase noise so MGCG converges without PyAMG fallback
+        rho_design = 0.5 * cand_raw + 0.5 * dens_filter.apply(cand_raw)
+        if symmetry:
+            rho_design = _symmetrize(rho_design, grid, symmetry)
+        if np.any(passive_void):
+            rho_design[passive_void] = 0.0
+        if np.any(passive_solid):
+            rho_design[passive_solid] = 1.0
+
+        rho_phys = _project_design(rho_design, dens_filter, passive_void, passive_solid, beta=16.0)
+        rho_design, n_bridges = _bridge_disconnected_anchors(
+            rho_design=rho_design,
+            rho_ml=ml_c,
+            rho_phys=rho_phys,
+            grid=grid,
+            clamp_elems=clamp_elems,
+            load_elems=load_elems,
+            passive_solid=passive_solid,
+            passive_void=passive_void,
+            r_min_voxels=r_min_voxels,
         )
+        if n_bridges > 0:
+            if symmetry:
+                rho_design = _symmetrize(rho_design, grid, symmetry)
+            if np.any(passive_void):
+                rho_design[passive_void] = 0.0
+            if np.any(passive_solid):
+                rho_design[passive_solid] = 1.0
+            rho_phys = _project_design(rho_design, dens_filter, passive_void, passive_solid, beta=16.0, eta=0.5)
+
+        locked_zero = passive_void.copy()
+        rho_design, rho_phys, locked_zero, n_pruned = _prune_floating_islands(
+            rho_design, rho_phys, grid, clamp_elems, passive_solid, passive_void, dens_filter, locked_zero, beta=16.0
+        )
+        rho_design, rho_phys = _match_projected_volume_fraction(
+            rho_design, dens_filter, target_vf, passive_void, passive_solid, locked_zero=locked_zero, beta=16.0
+        )
+        rho_design, rho_phys, locked_zero, n_pruned2 = _prune_floating_islands(
+            rho_design, rho_phys, grid, clamp_elems, passive_solid, passive_void, dens_filter, locked_zero, beta=16.0
+        )
+        n_pruned += n_pruned2
+        if n_pruned2 > 0:
+            rho_design, rho_phys = _match_projected_volume_fraction(
+                rho_design, dens_filter, target_vf, passive_void, passive_solid, locked_zero=locked_zero, beta=16.0
+            )
+        if symmetry:
+            rho_design = _symmetrize(rho_design, grid, symmetry)
+            if np.any(locked_zero):
+                rho_design[locked_zero] = 0.0
+            if np.any(passive_solid):
+                rho_design[passive_solid] = 1.0
+            rho_phys = _project_design(rho_design, dens_filter, passive_void, passive_solid, beta=16.0)
+
         ok, detached = _check_well_conditioned_topology(
             rho_phys, grid, clamp_elems, load_elems, passive_solid, thresh=0.45
         )
-        n_pruned = 0
-        if ok and np.any(detached):
-            n_pruned = int(np.sum(detached))
-            cand_clean = cand_target.copy()
-            cand_clean[detached] = 0.0
-            cand_clean = _match_volume_fraction(cand_clean, target_vf, passive_void, passive_solid)
-            rho_design, rho_phys = _preinvert_filter_and_project(
-                cand_clean, dens_filter, passive_void, passive_solid, beta=16.0, n_iters=4
-            )
-            ok, detached = _check_well_conditioned_topology(
-                rho_phys, grid, clamp_elems, load_elems, passive_solid, thresh=0.45
-            )
         vf_phys = float(np.mean(rho_phys))
-        healthy_vol = vf_phys >= 0.85 * target_vf
+        healthy_vol = vf_phys >= 0.90 * target_vf
         last_ok = ok
         last_det = int(np.sum(detached))
         last_vf = vf_phys
         if ok and not np.any(detached) and healthy_vol:
             print(
-                f"[surrogate] used {label_name} (pruned={n_pruned}, vf_phys={vf_phys:.4f})",
+                f"[surrogate] used {label_name} (bridged={n_bridges}, pruned={n_pruned}, vf_phys={vf_phys:.4f} vs target={target_vf:.4f})",
                 file=sys.stderr,
                 flush=True,
             )
@@ -384,6 +665,8 @@ class OnnxSurrogateUpsampler:
             target_vf=target_vf,
             passive_void=passive_void,
             passive_solid=passive_solid,
+            r_min_voxels=r_min_voxels,
+            symmetry=fine_spec.optimize.symmetry,
         )
         return rho_out
 
