@@ -3,11 +3,15 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
+import json
 from pathlib import Path
 import platform
 import os
+import subprocess
 import sys
+import time
 from typing import Any
 
 import numpy as np
@@ -27,7 +31,7 @@ from hephaestus.modules.structural.mgcg import mgcg_status
 from hephaestus.modules.structural.simp import OptimizationError, _build_passive_masks, run_simp
 from hephaestus.modules.structural.verify import verify_optimized_with_calculix
 from hephaestus.surrogate.coarse_to_fine import run_coarse_to_fine_simp
-from hephaestus.surrogate.infer import DEFAULT_MODEL_FILENAMES, SurrogateError, resolve_model_path
+from hephaestus.surrogate.infer import DEFAULT_MODEL_FILENAMES, SurrogateError, cuda_available, resolve_model_path
 from hephaestus.modules.thermal.fea import ThermalFEASolver
 from hephaestus.modules.thermal.gate import run_thermal_validation_gate
 from hephaestus.modules.thermal.simp import _build_thermal_masks, run_thermal_simp
@@ -384,8 +388,23 @@ def run_spec(
     coarse_to_fine: bool = False,
     polish_iters: int = 15,
     surrogate_model: str | Path | None = None,
+    use_gpu: bool = False,
+    threads: int | None = None,
 ) -> dict[str, Any]:
     """run full pipeline (optional gate -> SIMP -> optional solid ccx verify -> watertight STL)."""
+    if threads is not None:
+        if int(threads) < 1:
+            raise ValueError(f"threads must be >= 1, got {threads}")
+        t_str = str(int(threads))
+        os.environ["OMP_NUM_THREADS"] = t_str
+        os.environ["MKL_NUM_THREADS"] = t_str
+        os.environ["OPENBLAS_NUM_THREADS"] = t_str
+
+    if use_gpu and surrogate_model is None:
+        raise SurrogateError(
+            "GPU execution requested (--gpu) without --surrogate-model; GPU FEA solver is not implemented"
+        )
+
     spec = load_spec(spec_path)
     ds = spec.design_space
     grid = VoxelGrid(ds.nx, ds.ny, ds.nz, ds.voxel_mm)
@@ -399,6 +418,8 @@ def run_spec(
             spec,
             polish_iters=polish_iters,
             surrogate_model=surrogate_model,
+            surrogate_provider="cuda" if use_gpu else "cpu",
+            surrogate_threads=threads,
         )
         ver_report = None if skip_verify else verify_optimized_with_calculix(spec, grid, simp_res)
     elif spec.physics == "thermal":
@@ -456,6 +477,93 @@ def run_sweep(
         skip_gate=skip_gate,
         skip_verify=skip_verify,
     )
+
+
+def run_batch(
+    spec_paths: list[str | Path],
+    workers: int = 2,
+    threads_per_worker: int | None = None,
+    coarse_to_fine: bool = False,
+    polish_iters: int = 15,
+    surrogate_model: str | Path | None = None,
+    gpu_workers: int = 0,
+    skip_gate: bool = True,
+    skip_verify: bool = True,
+) -> dict[str, Any]:
+    """Run multiple independent spec files in parallel OS processes with partitioned CPU threads."""
+    if not spec_paths:
+        raise ValueError("spec_paths cannot be empty")
+    if workers < 1:
+        raise ValueError(f"workers must be >= 1, got {workers}")
+    if gpu_workers < 0:
+        raise ValueError(f"gpu_workers must be >= 0, got {gpu_workers}")
+    if gpu_workers > 0:
+        if surrogate_model is None:
+            raise SurrogateError(
+                "gpu_workers > 0 requires --surrogate-model; GPU FEA solver is not implemented"
+            )
+        if not cuda_available():
+            raise SurrogateError(
+                f"gpu_workers={gpu_workers} requested but CUDAExecutionProvider is unavailable in ONNX Runtime"
+            )
+
+    n_workers = max(1, min(int(workers), len(spec_paths)))
+    tpw = (
+        max(1, (os.cpu_count() or 4) // n_workers)
+        if threads_per_worker is None
+        else max(1, int(threads_per_worker))
+    )
+
+    def _run_one(item: tuple[int, str | Path]) -> dict[str, Any]:
+        idx, sp = item
+        use_gpu = idx < gpu_workers
+        cmd = [sys.executable, "-m", "hephaestus", "run", str(sp), "--threads", str(tpw), "--json"]
+        if skip_gate:
+            cmd.append("--skip-gate")
+        if skip_verify:
+            cmd.append("--skip-verify")
+        if coarse_to_fine:
+            cmd.extend(["--coarse-to-fine", "--polish-iters", str(polish_iters)])
+        if surrogate_model is not None:
+            cmd.extend(["--surrogate-model", str(surrogate_model)])
+        if use_gpu:
+            cmd.append("--gpu")
+
+        env = dict(os.environ)
+        env["OMP_NUM_THREADS"] = str(tpw)
+        env["MKL_NUM_THREADS"] = str(tpw)
+        env["OPENBLAS_NUM_THREADS"] = str(tpw)
+
+        t0 = time.perf_counter()
+        proc = subprocess.run(cmd, capture_output=True, text=True, env=env, check=False)
+        dt = time.perf_counter() - t0
+        if proc.returncode != 0:
+            tail = (proc.stdout + "\n" + proc.stderr)[-1200:]
+            raise RuntimeError(f"batch worker failed on {sp} (rc={proc.returncode}):\n{tail}")
+        data = json.loads(proc.stdout)
+        return {
+            "spec_path": str(sp),
+            "provider": "cuda" if use_gpu else "cpu",
+            "threads": tpw,
+            "wall_time_s": round(dt, 3),
+            "result": data,
+        }
+
+    t_all = time.perf_counter()
+    with ThreadPoolExecutor(max_workers=n_workers) as pool:
+        results = list(pool.map(_run_one, enumerate(spec_paths)))
+    total_wall = time.perf_counter() - t_all
+    sum_worker = sum(r["wall_time_s"] for r in results)
+    return {
+        "n_specs": len(spec_paths),
+        "workers": n_workers,
+        "threads_per_worker": tpw,
+        "gpu_workers": gpu_workers,
+        "total_wall_s": round(total_wall, 3),
+        "sum_worker_s": round(sum_worker, 3),
+        "speedup": round(sum_worker / max(total_wall, 1e-6), 2),
+        "runs": results,
+    }
 
 
 def audit_stl(stl_path: str | Path) -> dict[str, Any]:

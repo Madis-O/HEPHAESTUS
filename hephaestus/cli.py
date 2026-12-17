@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import asdict
+import os
 from pathlib import Path
 from typing import Sequence
 
@@ -426,6 +427,19 @@ def _print_c2f_card(c2f: CoarseToFineReport, spec_name: str) -> None:
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
+    if args.threads is not None:
+        if args.threads < 1:
+            raise ValueError(f"--threads must be >= 1, got {args.threads}")
+        t_str = str(args.threads)
+        os.environ["OMP_NUM_THREADS"] = t_str
+        os.environ["MKL_NUM_THREADS"] = t_str
+        os.environ["OPENBLAS_NUM_THREADS"] = t_str
+
+    if args.gpu and args.surrogate_model is None:
+        raise SurrogateError(
+            "--gpu requires --surrogate-model; GPU FEA solver is not implemented"
+        )
+
     spec = load_spec(args.spec)
     ds = spec.design_space
     grid = VoxelGrid(ds.nx, ds.ny, ds.nz, ds.voxel_mm)
@@ -439,6 +453,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
             spec,
             polish_iters=args.polish_iters,
             surrogate_model=args.surrogate_model,
+            surrogate_provider="cuda" if args.gpu else "cpu",
+            surrogate_threads=args.threads,
         )
         ver_report = None if args.skip_verify else verify_optimized_with_calculix(spec, grid, simp_res)
     elif spec.physics == "thermal":
@@ -537,6 +553,40 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_batch(args: argparse.Namespace) -> int:
+    res = api.run_batch(
+        spec_paths=args.specs,
+        workers=args.workers,
+        threads_per_worker=args.threads_per_worker,
+        coarse_to_fine=args.coarse_to_fine,
+        polish_iters=args.polish_iters,
+        surrogate_model=args.surrogate_model,
+        gpu_workers=args.gpu_workers,
+        skip_gate=not args.with_gate,
+        skip_verify=not args.with_verify,
+    )
+    if args.json:
+        emit_json(res)
+        return 0
+
+    fields = [
+        (
+            Path(r["spec_path"]).stem,
+            f"{r['provider']}@{r['threads']}t  {r['wall_time_s']:.1f}s  "
+            f"c={r['result']['simp']['final_compliance']:.2f}  SF={r['result']['simp']['safety_factor']:.2f}x  "
+            f"{r['result']['stl']['stl_path']}",
+        )
+        for r in res["runs"]
+    ]
+    print_card(
+        tag="DONE",
+        title=f"parallel batch ({res['n_specs']} parts)",
+        tldr=f"{res['total_wall_s']:.1f}s wall vs {res['sum_worker_s']:.1f}s sum ({res['speedup']:.2f}x, {res['workers']}w x {res['threads_per_worker']}t)",
+        fields=fields,
+    )
+    return 0
+
+
 def _cmd_audit(args: argparse.Namespace) -> int:
     res = api.audit_stl(args.stl)
     if args.json:
@@ -605,8 +655,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--coarse-to-fine", action="store_true", help="run fast 2x coarse solve -> upsample -> fine polish")
     p_run.add_argument("--polish-iters", type=int, default=15, help="fine-grid polish iterations for --coarse-to-fine (default: 15)")
     p_run.add_argument("--surrogate-model", default=None, help="path to .onnx surrogate model (or 'auto') for --coarse-to-fine")
+    p_run.add_argument("--gpu", action="store_true", help="require GPU execution (CUDA) for ONNX surrogate; fails loud if unavailable")
+    p_run.add_argument("--threads", type=int, default=None, help="CPU threads for solver and surrogate (sets OMP_NUM_THREADS)")
     p_run.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     p_run.set_defaults(func=_cmd_run)
+
+    p_bat = sub.add_parser("batch", help="run multiple specs concurrently across partitioned CPU threads")
+    p_bat.add_argument("specs", nargs="+", help="list of TOML spec paths")
+    p_bat.add_argument("--workers", type=int, default=2, help="number of concurrent worker processes (default: 2)")
+    p_bat.add_argument("--threads-per-worker", type=int, default=None, help="OMP threads per worker (default: cpus // workers)")
+    p_bat.add_argument("--coarse-to-fine", action="store_true", help="run coarse-to-fine on each part")
+    p_bat.add_argument("--polish-iters", type=int, default=15, help="fine polish iters when --coarse-to-fine is set")
+    p_bat.add_argument("--surrogate-model", default=None, help="path to .onnx surrogate model for each part")
+    p_bat.add_argument("--gpu-workers", type=int, default=0, help="assign --gpu to first K parts and CPU to the rest (fails loud if CUDA unavailable)")
+    p_bat.add_argument("--with-gate", action="store_true", help="run CalculiX pre-gate on every part")
+    p_bat.add_argument("--with-verify", action="store_true", help="run CalculiX solid verify on every part")
+    p_bat.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    p_bat.set_defaults(func=_cmd_batch)
 
     p_swp = sub.add_parser("sweep", help="parallel Pareto trade study across materials & volume fractions")
     p_swp.add_argument("spec", help="base TOML spec path")

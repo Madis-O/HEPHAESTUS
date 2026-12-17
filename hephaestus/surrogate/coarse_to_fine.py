@@ -73,6 +73,8 @@ def run_coarse_to_fine_simp(
     save_rho: bool = True,
     surrogate_model: str | Path | None = None,
     precomputed_coarse: tuple[SimpResult, float] | None = None,
+    surrogate_provider: str = "cpu",
+    surrogate_threads: int | None = None,
 ) -> tuple[SimpResult, CoarseToFineReport]:
     """Run coarse 2*h SIMP -> upsample (trilinear, ONNX surrogate, or callable) -> fine warm-started polish."""
     if polish_iters < 1:
@@ -80,7 +82,9 @@ def run_coarse_to_fine_simp(
 
     if upsampler is None and surrogate_model is not None:
         resolved = resolve_model_path(surrogate_model)
-        upsampler = make_onnx_upsampler(resolved)
+        upsampler = make_onnx_upsampler(
+            resolved, provider=surrogate_provider, num_threads=surrogate_threads
+        )
         if mode_name == "trilinear":
             mode_name = f"onnx:{resolved.stem}"
 

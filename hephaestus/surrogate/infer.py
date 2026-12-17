@@ -65,19 +65,28 @@ def _import_onnxruntime() -> Any:
     return ort
 
 
+def cuda_available() -> bool:
+    """Return True if ONNX Runtime has an active CUDAExecutionProvider."""
+    try:
+        ort = _import_onnxruntime()
+        return "CUDAExecutionProvider" in list(ort.get_available_providers())
+    except SurrogateError:
+        return False
+
+
 def _select_providers(ort: Any, provider: str) -> list[str]:
     avail = list(ort.get_available_providers())
     key = provider.strip().lower()
+    if key == "cpu":
+        return ["CPUExecutionProvider"]
     if key == "auto":
         if "CUDAExecutionProvider" in avail:
             return ["CUDAExecutionProvider", "CPUExecutionProvider"]
         return ["CPUExecutionProvider"]
-    if key == "cpu":
-        return ["CPUExecutionProvider"]
     if key == "cuda":
         if "CUDAExecutionProvider" in avail:
-            return ["CUDAExecutionProvider", "CPUExecutionProvider"]
-        raise SurrogateError(f"CUDAExecutionProvider requested but available providers are {avail}")
+            return ["CUDAExecutionProvider"]
+        raise SurrogateError(f"CUDAExecutionProvider requested via --gpu but available providers are {avail}")
     return [provider] if provider == "CPUExecutionProvider" else [provider, "CPUExecutionProvider"]
 
 
@@ -549,7 +558,7 @@ class OnnxSurrogateUpsampler:
     def __init__(
         self,
         model_path: str | Path | None = None,
-        provider: str = "auto",
+        provider: str = "cpu",
         tile_size: int = DEFAULT_TILE_SIZE,
         stride: int = 16,
         batch_size: int = 8,
@@ -571,6 +580,10 @@ class OnnxSurrogateUpsampler:
         providers = _select_providers(ort, provider)
         self._session = ort.InferenceSession(str(self.model_path), sess_options=sess_opts, providers=providers)
         self._active_providers: list[str] = list(self._session.get_providers())
+        if provider.strip().lower() == "cuda" and "CUDAExecutionProvider" not in self._active_providers:
+            raise SurrogateError(
+                f"CUDAExecutionProvider requested via --gpu but active providers are {self._active_providers}"
+            )
         self._input_name: str = self._session.get_inputs()[0].name
         self._output_name: str = self._session.get_outputs()[0].name
         self._blend: np.ndarray = make_cosine_blend_window(self.tile_size)
@@ -673,7 +686,7 @@ class OnnxSurrogateUpsampler:
 
 def make_onnx_upsampler(
     model_path: str | Path | None = None,
-    provider: str = "auto",
+    provider: str = "cpu",
     stride: int = 16,
     batch_size: int = 8,
     num_threads: int | None = None,
