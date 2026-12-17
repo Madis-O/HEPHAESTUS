@@ -32,6 +32,7 @@ class CoarseToFineReport:
     polish_time_s: float
     total_time_s: float
     coarse_greyness_mnd_pct: float
+    surrogate_path: str = ""
 
 
 def build_coarse_spec(fine_spec: Spec, factor: int = 2) -> Spec:
@@ -122,8 +123,10 @@ def run_coarse_to_fine_simp(
             (c_ds.nx, c_ds.ny, c_ds.nz),
             (f_ds.nx, f_ds.ny, f_ds.nz),
         )
+        surrogate_path = "trilinear"
     else:
         rho_fine_0 = upsampler(coarse_res, coarse_grid, spec, fine_grid)
+        surrogate_path = str(getattr(upsampler, "last_path", "")) or mode_name
     upsample_time_s = time.perf_counter() - t_u
 
     t_p = time.perf_counter()
@@ -151,5 +154,6 @@ def run_coarse_to_fine_simp(
         polish_time_s=polish_time_s,
         total_time_s=total_time_s,
         coarse_greyness_mnd_pct=coarse_res.greyness_mnd_pct,
+        surrogate_path=surrogate_path,
     )
     return fine_res, report
