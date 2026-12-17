@@ -6,6 +6,7 @@ from __future__ import annotations
 import ctypes
 from dataclasses import dataclass
 from pathlib import Path
+import os
 import platform
 import shutil
 import subprocess
@@ -24,6 +25,7 @@ from hephaestus.modules.structural.element import stiffness_matrix_unit
 
 _C_DBL_PTR = ctypes.POINTER(ctypes.c_double)
 _C_U8_PTR = ctypes.POINTER(ctypes.c_uint8)
+_C_I32_PTR = ctypes.POINTER(ctypes.c_int32)
 
 _LIB_CACHE: ctypes.CDLL | None = None
 _LIB_FAILED = False
@@ -88,15 +90,48 @@ def _compile_and_load_lib() -> ctypes.CDLL | None:
                     )
                 cmds.append((cc, [cc, "-O3", "-mcpu=native", "-shared", "-fPIC", str(src), "-o", str(lib_path)]))
         elif sys_name == "Windows":
+            obj_path = build_dir / "c3d8_kernel.obj"
+            cl = shutil.which("cl")
+            if cl:
+                cmds.append((cl, [cl, "/nologo", "/O2", "/LD", "/openmp", f"/Fo:{obj_path}", str(src), f"/Fe:{lib_path}"]))
+                cmds.append((cl, [cl, "/nologo", "/O2", "/LD", f"/Fo:{obj_path}", str(src), f"/Fe:{lib_path}"]))
+            else:
+                vcvars_candidates = [
+                    Path(r"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"),
+                    Path(r"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"),
+                    Path(r"C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Auxiliary\Build\vcvars64.bat"),
+                    Path(r"C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"),
+                ]
+                for vcvars in vcvars_candidates:
+                    if vcvars.is_file():
+                        bat = build_dir / "_build_msvc.bat"
+                        bat.write_text(
+                            f'@echo off\r\n'
+                            f'call "{vcvars}" >nul 2>&1 || exit /b 1\r\n'
+                            f'cd /d "{build_dir}"\r\n'
+                            f'cl /nologo /O2 /LD /openmp "/Fo:{obj_path}" "{src}" "/Fe:{lib_path}"\r\n',
+                            encoding="utf-8",
+                        )
+                        bat_no_omp = build_dir / "_build_msvc_noomp.bat"
+                        bat_no_omp.write_text(
+                            f'@echo off\r\n'
+                            f'call "{vcvars}" >nul 2>&1 || exit /b 1\r\n'
+                            f'cd /d "{build_dir}"\r\n'
+                            f'cl /nologo /O2 /LD "/Fo:{obj_path}" "{src}" "/Fe:{lib_path}"\r\n',
+                            encoding="utf-8",
+                        )
+                        cmds.append((str(vcvars), ["cmd", "/c", str(bat)]))
+                        cmds.append((str(vcvars), ["cmd", "/c", str(bat_no_omp)]))
+                        break
             for cc_name in ("clang", "gcc"):
                 cc = shutil.which(cc_name)
+                if not cc and cc_name == "clang":
+                    llvm_clang = Path(r"C:\Program Files\LLVM\bin\clang.exe")
+                    if llvm_clang.is_file():
+                        cc = str(llvm_clang)
                 if cc:
                     cmds.append((cc, [cc, "-O3", "-shared", "-fopenmp", str(src), "-o", str(lib_path)]))
                     cmds.append((cc, [cc, "-O3", "-shared", str(src), "-o", str(lib_path)]))
-            cl = shutil.which("cl")
-            if cl:
-                cmds.append((cl, [cl, "/nologo", "/O2", "/LD", "/openmp", str(src), f"/Fe:{lib_path}"]))
-                cmds.append((cl, [cl, "/nologo", "/O2", "/LD", str(src), f"/Fe:{lib_path}"]))
         else:
             cc = shutil.which("clang") or shutil.which("gcc") or shutil.which("cc")
             if cc:
@@ -161,6 +196,15 @@ def _compile_and_load_lib() -> ctypes.CDLL | None:
         ctypes.c_int, ctypes.c_int, ctypes.c_int,
         _C_DBL_PTR, _C_DBL_PTR, _C_DBL_PTR,
     ]
+    lib.c3d8_bsr3_residual.argtypes = [
+        ctypes.c_int, _C_I32_PTR, _C_I32_PTR, _C_DBL_PTR,
+        _C_DBL_PTR, _C_DBL_PTR, _C_DBL_PTR,
+    ]
+    lib.c3d8_bsr3_smooth.argtypes = [
+        ctypes.c_int, _C_I32_PTR, _C_I32_PTR, _C_DBL_PTR,
+        _C_U8_PTR, _C_DBL_PTR, _C_DBL_PTR, _C_DBL_PTR, _C_DBL_PTR,
+        ctypes.c_double, ctypes.c_int,
+    ]
 
     _LIB_CACHE = lib
     return lib
@@ -172,6 +216,10 @@ def _dptr(arr: np.ndarray):
 
 def _u8ptr(arr: np.ndarray):
     return arr.ctypes.data_as(_C_U8_PTR)
+
+
+def _i32ptr(arr: np.ndarray):
+    return arr.ctypes.data_as(_C_I32_PTR)
 
 
 @dataclass
@@ -188,6 +236,9 @@ class _MGLevel:
     e_elem: np.ndarray | None = None
     coarse_lu: object | None = None
     K_bc: sparse.csr_matrix | sparse.bsr_matrix | None = None    # galerkin levels (1+) only
+    bsr_indptr: np.ndarray | None = None
+    bsr_indices: np.ndarray | None = None
+    bsr_data: np.ndarray | None = None
     P: sparse.csr_matrix | None = None       # prolongation to this level from the next one
 
 
@@ -311,7 +362,11 @@ class MGCGSolver:
                 lvl.coarse_lu = spla.splu(K_bc_csr.tocsc())
                 break
             K_bc_bsr = K_bc_csr.tobsr(blocksize=(3, 3))
+            K_bc_bsr.sort_indices()
             lvl.K_bc = K_bc_bsr
+            lvl.bsr_indptr = np.ascontiguousarray(K_bc_bsr.indptr, dtype=np.int32)
+            lvl.bsr_indices = np.ascontiguousarray(K_bc_bsr.indices, dtype=np.int32)
+            lvl.bsr_data = np.ascontiguousarray(K_bc_bsr.data, dtype=np.float64)
             dinv_blk = get_block_diag(K_bc_bsr, blocksize=3, inv_flag=True)
             lvl.d_inv = np.ascontiguousarray(dinv_blk, dtype=np.float64).ravel()
             K = (lvl.P.T @ K @ lvl.P).tocsr()
@@ -325,39 +380,73 @@ class MGCGSolver:
             return
 
         g = lvl.grid
-        A = lvl.K_bc
+        sx, sy, sz = lvl.stride_to_next
+        nxt = self.levels[lvl_idx + 1]
+
         # sweep 0 from x=0 skips redundant A @ 0 matvec: x = omega * D_inv @ b
         self.lib.c3d8_apply_dinv(
             g.n_nodes, _dptr(lvl.d_inv), _u8ptr(lvl.free_mask), _dptr(b), _dptr(x), self.OMEGA
         )
-        for _ in range(self.N_SMOOTH - 1):
-            r = b - A @ x
-            self.lib.c3d8_apply_dinv(
-                g.n_nodes, _dptr(lvl.d_inv), _u8ptr(lvl.free_mask), _dptr(r), _dptr(lvl.r_buf), self.OMEGA
-            )
-            x += lvl.r_buf
 
-        # residual r = b - A x, restrict -> recurse -> prolongate via compiled OpenMP C kernels
-        r = b - A @ x
-        sx, sy, sz = lvl.stride_to_next
-        nxt = self.levels[lvl_idx + 1]
+        if os.environ.get("HEPHAESTUS_MGCG_PY_SPARSE") == "1":
+            A = lvl.K_bc
+            for _ in range(self.N_SMOOTH - 1):
+                r = b - A @ x
+                self.lib.c3d8_apply_dinv(
+                    g.n_nodes, _dptr(lvl.d_inv), _u8ptr(lvl.free_mask), _dptr(r), _dptr(lvl.r_buf), self.OMEGA
+                )
+                x += lvl.r_buf
+
+            r = b - A @ x
+            self.lib.c3d8_restrict(
+                g.nx, g.ny, g.nz, sx, sy, sz,
+                _dptr(r), _dptr(nxt.b_buf), _u8ptr(nxt.free_mask),
+            )
+            self._v_cycle_sparse(lvl_idx + 1, nxt.b_buf, nxt.x_buf)
+            self.lib.c3d8_prolong_add(
+                g.nx, g.ny, g.nz, sx, sy, sz,
+                _dptr(nxt.x_buf), _dptr(x), _u8ptr(lvl.free_mask),
+            )
+
+            for _ in range(self.N_SMOOTH):
+                r = b - A @ x
+                self.lib.c3d8_apply_dinv(
+                    g.n_nodes, _dptr(lvl.d_inv), _u8ptr(lvl.free_mask), _dptr(r), _dptr(lvl.r_buf), self.OMEGA
+                )
+                x += lvl.r_buf
+            return
+
+        indptr_p = _i32ptr(lvl.bsr_indptr)
+        indices_p = _i32ptr(lvl.bsr_indices)
+        data_p = _dptr(lvl.bsr_data)
+        dinv_p = _dptr(lvl.d_inv)
+        fmask_p = _u8ptr(lvl.free_mask)
+        b_p = _dptr(b)
+        x_p = _dptr(x)
+        r_p = _dptr(lvl.r_buf)
+
+        if self.N_SMOOTH > 1:
+            self.lib.c3d8_bsr3_smooth(
+                g.n_nodes, indptr_p, indices_p, data_p, fmask_p, dinv_p,
+                b_p, x_p, r_p, self.OMEGA, self.N_SMOOTH - 1,
+            )
+
+        self.lib.c3d8_bsr3_residual(
+            g.n_nodes, indptr_p, indices_p, data_p, b_p, x_p, r_p,
+        )
         self.lib.c3d8_restrict(
             g.nx, g.ny, g.nz, sx, sy, sz,
-            _dptr(r), _dptr(nxt.b_buf), _u8ptr(nxt.free_mask),
+            r_p, _dptr(nxt.b_buf), _u8ptr(nxt.free_mask),
         )
         self._v_cycle_sparse(lvl_idx + 1, nxt.b_buf, nxt.x_buf)
         self.lib.c3d8_prolong_add(
             g.nx, g.ny, g.nz, sx, sy, sz,
-            _dptr(nxt.x_buf), _dptr(x), _u8ptr(lvl.free_mask),
+            _dptr(nxt.x_buf), x_p, fmask_p,
         )
-
-        # symmetric post-smoothing
-        for _ in range(self.N_SMOOTH):
-            r = b - A @ x
-            self.lib.c3d8_apply_dinv(
-                g.n_nodes, _dptr(lvl.d_inv), _u8ptr(lvl.free_mask), _dptr(r), _dptr(lvl.r_buf), self.OMEGA
-            )
-            x += lvl.r_buf
+        self.lib.c3d8_bsr3_smooth(
+            g.n_nodes, indptr_p, indices_p, data_p, fmask_p, dinv_p,
+            b_p, x_p, r_p, self.OMEGA, self.N_SMOOTH,
+        )
 
     def _v_cycle(self, lvl_idx: int, b: np.ndarray, x: np.ndarray) -> None:
         lvl = self.levels[lvl_idx]

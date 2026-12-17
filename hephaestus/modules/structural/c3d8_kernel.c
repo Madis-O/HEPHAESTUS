@@ -64,8 +64,9 @@ HEPH_EXPORT void c3d8_matvec(
     const int nny = ny + 1;
     const int n_dof = 3 * nnx * nny * (nz + 1);
 
+    int i;
     #pragma omp parallel for schedule(static)
-    for (int i = 0; i < n_dof; ++i) {
+    for (i = 0; i < n_dof; ++i) {
         y[i] = 0.0;
     }
 
@@ -73,8 +74,9 @@ HEPH_EXPORT void c3d8_matvec(
     for (int cz = 0; cz < 2; ++cz) {
         for (int cy = 0; cy < 2; ++cy) {
             for (int cx = 0; cx < 2; ++cx) {
+                int ez;
                 HEPH_OMP_COLLAPSE2
-                for (int ez = cz; ez < nz; ez += 2) {
+                for (ez = cz; ez < nz; ez += 2) {
                     for (int ey = cy; ey < ny; ey += 2) {
                         for (int ex = cx; ex < nx; ex += 2) {
                             const double Ee = E_elem[elem_idx(ex, ey, ez, nx, ny)];
@@ -124,8 +126,9 @@ HEPH_EXPORT void c3d8_block_diag_inv(
     const int nny = ny + 1;
     const int n_nodes = nnx * nny * (nz + 1);
 
+    int i;
     #pragma omp parallel for schedule(static)
-    for (int i = 0; i < 9 * n_nodes; ++i) {
+    for (i = 0; i < 9 * n_nodes; ++i) {
         d_inv[i] = 0.0;
     }
 
@@ -142,8 +145,9 @@ HEPH_EXPORT void c3d8_block_diag_inv(
     for (int cz = 0; cz < 2; ++cz) {
         for (int cy = 0; cy < 2; ++cy) {
             for (int cx = 0; cx < 2; ++cx) {
+                int ez;
                 HEPH_OMP_COLLAPSE2
-                for (int ez = cz; ez < nz; ez += 2) {
+                for (ez = cz; ez < nz; ez += 2) {
                     for (int ey = cy; ey < ny; ey += 2) {
                         for (int ex = cx; ex < nx; ex += 2) {
                             const double Ee = E_elem[elem_idx(ex, ey, ez, nx, ny)];
@@ -164,8 +168,9 @@ HEPH_EXPORT void c3d8_block_diag_inv(
     }
 
     // invert every 3x3 SPD nodal block analytically
+    int nid;
     #pragma omp parallel for schedule(static)
-    for (int nid = 0; nid < n_nodes; ++nid) {
+    for (nid = 0; nid < n_nodes; ++nid) {
         const int dbase = 3 * nid;
         double *m = d_inv + 9 * nid;
         const uint8_t f0 = free_mask[dbase + 0];
@@ -220,8 +225,9 @@ HEPH_EXPORT void c3d8_apply_dinv(
     double *x,
     double omega
 ) {
+    int nid;
     #pragma omp parallel for schedule(static)
-    for (int nid = 0; nid < n_nodes; ++nid) {
+    for (nid = 0; nid < n_nodes; ++nid) {
         const int db = 3 * nid;
         const double *m = d_inv + 9 * nid;
         const double b0 = free_mask[db + 0] ? b[db + 0] : 0.0;
@@ -248,8 +254,9 @@ HEPH_EXPORT void c3d8_block_jacobi_smooth(
     const int n_nodes = (nx + 1) * (ny + 1) * (nz + 1);
     for (int s = 0; s < n_sweeps; ++s) {
         c3d8_matvec(nx, ny, nz, ke_unit, E_elem, x, tmp_r, free_mask);
+        int nid;
         #pragma omp parallel for schedule(static)
-        for (int nid = 0; nid < n_nodes; ++nid) {
+        for (nid = 0; nid < n_nodes; ++nid) {
             const int db = 3 * nid;
             const double *m = d_inv + 9 * nid;
             const double r0 = free_mask[db + 0] ? (b[db + 0] - tmp_r[db + 0]) : 0.0;
@@ -279,8 +286,9 @@ HEPH_EXPORT void c3d8_restrict(
     const int oy_lo = -(sy - 1), oy_hi = (sy - 1);
     const int oz_lo = -(sz - 1), oz_hi = (sz - 1);
 
+    int cz;
     HEPH_OMP_COLLAPSE2
-    for (int cz = 0; cz < cnnz; ++cz) {
+    for (cz = 0; cz < cnnz; ++cz) {
         for (int cy = 0; cy < cnny; ++cy) {
             for (int cx = 0; cx < cnnx; ++cx) {
                 const int cb = 3 * node_idx(cx, cy, cz, cnnx, cnny);
@@ -326,8 +334,9 @@ HEPH_EXPORT void c3d8_prolong_add(
     const int fnnx = fnx + 1, fnny = fny + 1, fnnz = fnz + 1;
     const int cnnx = cnx + 1, cnny = cny + 1;
 
+    int fz;
     HEPH_OMP_COLLAPSE2
-    for (int fz = 0; fz < fnnz; ++fz) {
+    for (fz = 0; fz < fnnz; ++fz) {
         for (int fy = 0; fy < fnny; ++fy) {
             int cz_i[2], cy_i[2];
             double wz_v[2], wy_v[2];
@@ -381,8 +390,9 @@ HEPH_EXPORT void c3d8_elem_ce(
     const int nnx = nx + 1;
     const int nny = ny + 1;
 
+    int ez;
     HEPH_OMP_COLLAPSE2
-    for (int ez = 0; ez < nz; ++ez) {
+    for (ez = 0; ez < nz; ++ez) {
         for (int ey = 0; ey < ny; ++ey) {
             for (int ex = 0; ex < nx; ++ex) {
                 int nids[8];
@@ -405,6 +415,88 @@ HEPH_EXPORT void c3d8_elem_ce(
                 }
                 out_ce[elem_idx(ex, ey, ez, nx, ny)] = ce;
             }
+        }
+    }
+}
+
+static inline void bsr3_row_dot(
+    int nid,
+    const int32_t *indptr,
+    const int32_t *indices,
+    const double *data,
+    const double *x,
+    double *out0, double *out1, double *out2
+) {
+    const int32_t k0 = indptr[nid];
+    const int32_t k1 = indptr[nid + 1];
+    double s0 = 0.0, s1 = 0.0, s2 = 0.0;
+    for (int32_t k = k0; k < k1; ++k) {
+        const double *blk = data + (size_t)k * 9;
+        const double *xv = x + (size_t)indices[k] * 3;
+        const double x0 = xv[0], x1 = xv[1], x2 = xv[2];
+        s0 += blk[0] * x0 + blk[1] * x1 + blk[2] * x2;
+        s1 += blk[3] * x0 + blk[4] * x1 + blk[5] * x2;
+        s2 += blk[6] * x0 + blk[7] * x1 + blk[8] * x2;
+    }
+    *out0 = s0;
+    *out1 = s1;
+    *out2 = s2;
+}
+
+HEPH_EXPORT void c3d8_bsr3_residual(
+    int n_nodes,
+    const int32_t *indptr,
+    const int32_t *indices,
+    const double *data,
+    const double *b,
+    const double *x,
+    double *r
+) {
+    int nid;
+    #pragma omp parallel for schedule(static)
+    for (nid = 0; nid < n_nodes; ++nid) {
+        double y0, y1, y2;
+        bsr3_row_dot(nid, indptr, indices, data, x, &y0, &y1, &y2);
+        const int db = 3 * nid;
+        r[db + 0] = b[db + 0] - y0;
+        r[db + 1] = b[db + 1] - y1;
+        r[db + 2] = b[db + 2] - y2;
+    }
+}
+
+HEPH_EXPORT void c3d8_bsr3_smooth(
+    int n_nodes,
+    const int32_t *indptr,
+    const int32_t *indices,
+    const double *data,
+    const uint8_t *free_mask,
+    const double *d_inv,
+    const double *b,
+    double *x,
+    double *tmp_r,
+    double omega,
+    int n_sweeps
+) {
+    const int n_dof = 3 * n_nodes;
+    for (int s = 0; s < n_sweeps; ++s) {
+        int nid;
+        #pragma omp parallel for schedule(static)
+        for (nid = 0; nid < n_nodes; ++nid) {
+            const int db = 3 * nid;
+            double y0, y1, y2;
+            bsr3_row_dot(nid, indptr, indices, data, x, &y0, &y1, &y2);
+            const double r0 = free_mask[db + 0] ? (b[db + 0] - y0) : 0.0;
+            const double r1 = free_mask[db + 1] ? (b[db + 1] - y1) : 0.0;
+            const double r2 = free_mask[db + 2] ? (b[db + 2] - y2) : 0.0;
+            const double *m = d_inv + 9 * nid;
+            tmp_r[db + 0] = free_mask[db + 0] ? omega * (m[0] * r0 + m[1] * r1 + m[2] * r2) : 0.0;
+            tmp_r[db + 1] = free_mask[db + 1] ? omega * (m[3] * r0 + m[4] * r1 + m[5] * r2) : 0.0;
+            tmp_r[db + 2] = free_mask[db + 2] ? omega * (m[6] * r0 + m[7] * r1 + m[8] * r2) : 0.0;
+        }
+        int i;
+        #pragma omp parallel for schedule(static)
+        for (i = 0; i < n_dof; ++i) {
+            x[i] += tmp_r[i];
         }
     }
 }
