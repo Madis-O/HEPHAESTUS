@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import ctypes
 from dataclasses import dataclass
+import math
 from pathlib import Path
 import os
 import platform
@@ -206,6 +207,41 @@ def _compile_and_load_lib() -> ctypes.CDLL | None:
     lib.c3d8_bsr3_diag_inv.argtypes = [
         ctypes.c_int, _C_I32_PTR, _C_I32_PTR, _C_DBL_PTR, _C_DBL_PTR,
     ]
+    lib.c3d8_level0_down.argtypes = [
+        ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        _C_DBL_PTR, _C_DBL_PTR, _C_U8_PTR, _C_DBL_PTR,
+        _C_DBL_PTR, _C_DBL_PTR, _C_DBL_PTR, ctypes.c_double, ctypes.c_int,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, _C_DBL_PTR, _C_U8_PTR,
+    ]
+    lib.c3d8_level0_up.argtypes = [
+        ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        _C_DBL_PTR, _C_DBL_PTR, _C_U8_PTR, _C_DBL_PTR,
+        _C_DBL_PTR, _C_DBL_PTR, _C_DBL_PTR, ctypes.c_double, ctypes.c_int,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, _C_DBL_PTR,
+    ]
+    lib.c3d8_bsr3_down.argtypes = [
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        _C_I32_PTR, _C_I32_PTR, _C_DBL_PTR, _C_U8_PTR, _C_DBL_PTR,
+        _C_DBL_PTR, _C_DBL_PTR, _C_DBL_PTR, ctypes.c_double, ctypes.c_int,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, _C_DBL_PTR, _C_U8_PTR,
+    ]
+    lib.c3d8_bsr3_up.argtypes = [
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        _C_I32_PTR, _C_I32_PTR, _C_DBL_PTR, _C_U8_PTR, _C_DBL_PTR,
+        _C_DBL_PTR, _C_DBL_PTR, _C_DBL_PTR, ctypes.c_double, ctypes.c_int,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, _C_DBL_PTR,
+    ]
+    lib.c3d8_dot.argtypes = [ctypes.c_int, _C_DBL_PTR, _C_DBL_PTR]
+    lib.c3d8_dot.restype = ctypes.c_double
+    lib.c3d8_mask_copy_norm2.argtypes = [ctypes.c_int, _C_U8_PTR, _C_DBL_PTR, _C_DBL_PTR]
+    lib.c3d8_mask_copy_norm2.restype = ctypes.c_double
+    lib.c3d8_sub_norm2.argtypes = [ctypes.c_int, _C_DBL_PTR, _C_DBL_PTR, _C_DBL_PTR]
+    lib.c3d8_sub_norm2.restype = ctypes.c_double
+    lib.c3d8_pcg_axpy_norm2.argtypes = [
+        ctypes.c_int, ctypes.c_double, _C_DBL_PTR, _C_DBL_PTR, _C_DBL_PTR, _C_DBL_PTR,
+    ]
+    lib.c3d8_pcg_axpy_norm2.restype = ctypes.c_double
+    lib.c3d8_pcg_xpby.argtypes = [ctypes.c_int, ctypes.c_double, _C_DBL_PTR, _C_DBL_PTR]
 
     _LIB_CACHE = lib
     return lib
@@ -332,6 +368,13 @@ class MGCGSolver:
                 if lvl.stride_to_next is not None:
                     g = lvl.grid
                     lvl.P = galerkin.prolongation((g.nx, g.ny, g.nz), lvl.stride_to_next)
+            ndof0 = l0.grid.n_dof
+            self._b_buf = np.zeros(ndof0, dtype=np.float64)
+            self._u_buf = np.zeros(ndof0, dtype=np.float64)
+            self._r_buf = np.zeros(ndof0, dtype=np.float64)
+            self._z_buf = np.zeros(ndof0, dtype=np.float64)
+            self._p_buf = np.zeros(ndof0, dtype=np.float64)
+            self._Ap_buf = np.zeros(ndof0, dtype=np.float64)
 
     @staticmethod
     def _coarsen_fixed(fine_free: np.ndarray, fine_dims: tuple[int, int, int], stride: tuple[int, int, int]) -> np.ndarray:
@@ -423,12 +466,10 @@ class MGCGSolver:
         sx, sy, sz = lvl.stride_to_next
         nxt = self.levels[lvl_idx + 1]
 
-        # sweep 0 from x=0 skips redundant A @ 0 matvec: x = omega * D_inv @ b
-        self.lib.c3d8_apply_dinv(
-            g.n_nodes, _dptr(lvl.d_inv), _u8ptr(lvl.free_mask), _dptr(b), _dptr(x), self.OMEGA
-        )
-
         if os.environ.get("HEPHAESTUS_MGCG_PY_SPARSE") == "1":
+            self.lib.c3d8_apply_dinv(
+                g.n_nodes, _dptr(lvl.d_inv), _u8ptr(lvl.free_mask), _dptr(b), _dptr(x), self.OMEGA
+            )
             A = lvl.K_bc
             for _ in range(self.N_SMOOTH - 1):
                 r = b - A @ x
@@ -465,27 +506,18 @@ class MGCGSolver:
         x_p = _dptr(x)
         r_p = _dptr(lvl.r_buf)
 
-        if self.N_SMOOTH > 1:
-            self.lib.c3d8_bsr3_smooth(
-                g.n_nodes, indptr_p, indices_p, data_p, fmask_p, dinv_p,
-                b_p, x_p, r_p, self.OMEGA, self.N_SMOOTH - 1,
-            )
-
-        self.lib.c3d8_bsr3_residual(
-            g.n_nodes, indptr_p, indices_p, data_p, b_p, x_p, r_p,
-        )
-        self.lib.c3d8_restrict(
-            g.nx, g.ny, g.nz, sx, sy, sz,
-            r_p, _dptr(nxt.b_buf), _u8ptr(nxt.free_mask),
+        self.lib.c3d8_bsr3_down(
+            g.n_nodes, g.nx, g.ny, g.nz,
+            indptr_p, indices_p, data_p, fmask_p, dinv_p,
+            b_p, x_p, r_p, self.OMEGA, self.N_SMOOTH,
+            sx, sy, sz, _dptr(nxt.b_buf), _u8ptr(nxt.free_mask),
         )
         self._v_cycle_sparse(lvl_idx + 1, nxt.b_buf, nxt.x_buf)
-        self.lib.c3d8_prolong_add(
-            g.nx, g.ny, g.nz, sx, sy, sz,
-            _dptr(nxt.x_buf), x_p, fmask_p,
-        )
-        self.lib.c3d8_bsr3_smooth(
-            g.n_nodes, indptr_p, indices_p, data_p, fmask_p, dinv_p,
+        self.lib.c3d8_bsr3_up(
+            g.n_nodes, g.nx, g.ny, g.nz,
+            indptr_p, indices_p, data_p, fmask_p, dinv_p,
             b_p, x_p, r_p, self.OMEGA, self.N_SMOOTH,
+            sx, sy, sz, _dptr(nxt.x_buf),
         )
 
     def _v_cycle(self, lvl_idx: int, b: np.ndarray, x: np.ndarray) -> None:
@@ -496,42 +528,26 @@ class MGCGSolver:
             self._v_cycle_sparse(lvl_idx, b, x)
             return
 
-        # sweep 0 from x=0 skips an extra matvec: x = omega * D_inv @ b
-        self.lib.c3d8_apply_dinv(
-            g.n_nodes, _dptr(lvl.d_inv), _u8ptr(lvl.free_mask), _dptr(b), _dptr(x), self.OMEGA
-        )
-        if self.N_SMOOTH > 1:
-            self.lib.c3d8_block_jacobi_smooth(
-                g.nx, g.ny, g.nz,
-                _dptr(lvl.ke_unit), _dptr(lvl.e_elem), _u8ptr(lvl.free_mask), _dptr(lvl.d_inv),
-                _dptr(b), _dptr(x), _dptr(lvl.r_buf), self.OMEGA, self.N_SMOOTH - 1,
-            )
-
-        # residual r = b - K x
-        self.lib.c3d8_matvec(
-            g.nx, g.ny, g.nz,
-            _dptr(lvl.ke_unit), _dptr(lvl.e_elem), _dptr(x), _dptr(lvl.r_buf), _u8ptr(lvl.free_mask),
-        )
-        np.subtract(b, lvl.r_buf, out=lvl.r_buf)
-
-        # restrict -> recurse -> prolongate
         sx, sy, sz = lvl.stride_to_next
         nxt = self.levels[lvl_idx + 1]
-        self.lib.c3d8_restrict(
-            g.nx, g.ny, g.nz, sx, sy, sz,
-            _dptr(lvl.r_buf), _dptr(nxt.b_buf), _u8ptr(nxt.free_mask),
+        ke_p = _dptr(lvl.ke_unit)
+        e_p = _dptr(lvl.e_elem)
+        fmask_p = _u8ptr(lvl.free_mask)
+        dinv_p = _dptr(lvl.d_inv)
+        b_p = _dptr(b)
+        x_p = _dptr(x)
+        r_p = _dptr(lvl.r_buf)
+
+        self.lib.c3d8_level0_down(
+            g.nx, g.ny, g.nz, ke_p, e_p, fmask_p, dinv_p,
+            b_p, x_p, r_p, self.OMEGA, self.N_SMOOTH,
+            sx, sy, sz, _dptr(nxt.b_buf), _u8ptr(nxt.free_mask),
         )
         self._v_cycle(lvl_idx + 1, nxt.b_buf, nxt.x_buf)
-        self.lib.c3d8_prolong_add(
-            g.nx, g.ny, g.nz, sx, sy, sz,
-            _dptr(nxt.x_buf), _dptr(x), _u8ptr(lvl.free_mask),
-        )
-
-        # symmetric post-smoothing
-        self.lib.c3d8_block_jacobi_smooth(
-            g.nx, g.ny, g.nz,
-            _dptr(lvl.ke_unit), _dptr(lvl.e_elem), _u8ptr(lvl.free_mask), _dptr(lvl.d_inv),
-            _dptr(b), _dptr(x), _dptr(lvl.r_buf), self.OMEGA, self.N_SMOOTH,
+        self.lib.c3d8_level0_up(
+            g.nx, g.ny, g.nz, ke_p, e_p, fmask_p, dinv_p,
+            b_p, x_p, r_p, self.OMEGA, self.N_SMOOTH,
+            sx, sy, sz, _dptr(nxt.x_buf),
         )
 
     def matvec(self, x: np.ndarray, y: np.ndarray) -> None:
@@ -554,53 +570,67 @@ class MGCGSolver:
     ) -> tuple[np.ndarray, int, float] | None:
         """matrix-free PCG with geometric V-cycle preconditioner; returns None if not converged."""
         lvl0 = self.levels[0]
-        fmask_bool = lvl0.free_mask.astype(bool)
-        b = np.where(fmask_bool, f, 0.0)
-        b_norm = float(np.linalg.norm(b))
+        g0 = lvl0.grid
+        ndof = g0.n_dof
+        ke_p = _dptr(lvl0.ke_unit)
+        e_p = _dptr(lvl0.e_elem)
+        fmask_p = _u8ptr(lvl0.free_mask)
+
+        b = self._b_buf
+        u = self._u_buf
+        r = self._r_buf
+        z = self._z_buf
+        p = self._p_buf
+        Ap = self._Ap_buf
+
+        f_c = np.ascontiguousarray(f, dtype=np.float64)
+        b_norm2 = self.lib.c3d8_mask_copy_norm2(ndof, fmask_p, _dptr(f_c), _dptr(b))
+        b_norm = math.sqrt(b_norm2)
         if b_norm == 0.0:
             return None
 
-        u = np.where(fmask_bool, u0, 0.0) if u0 is not None else np.zeros_like(b)
-        Ap = np.empty_like(b)
-        z = np.empty_like(b)
+        if u0 is not None:
+            u0_c = np.ascontiguousarray(u0, dtype=np.float64)
+            self.lib.c3d8_mask_copy_norm2(ndof, fmask_p, _dptr(u0_c), _dptr(u))
+        else:
+            u.fill(0.0)
 
-        self.matvec(u, Ap)
-        r = b - Ap
-        rel = float(np.linalg.norm(r) / b_norm)
+        self.lib.c3d8_matvec(g0.nx, g0.ny, g0.nz, ke_p, e_p, _dptr(u), _dptr(Ap), fmask_p)
+        r_norm2 = self.lib.c3d8_sub_norm2(ndof, _dptr(b), _dptr(Ap), _dptr(r))
+        rel = math.sqrt(r_norm2) / b_norm
         if rel <= rtol:
-            return u, 0, rel
+            return u.copy(), 0, rel
 
         self._v_cycle(0, r, z)
-        p = z.copy()
-        rz = float(np.dot(r, z))
-        if not np.isfinite(rz) or rz <= 0.0:
+        np.copyto(p, z)
+        rz = self.lib.c3d8_dot(ndof, _dptr(r), _dptr(z))
+        if not math.isfinite(rz) or rz <= 0.0:
             return None
 
         tol_abs = rtol * b_norm
+        tol_abs2 = tol_abs * tol_abs
         for it in range(1, maxiter + 1):
-            self.matvec(p, Ap)
-            pAp = float(np.dot(p, Ap))
-            if not np.isfinite(pAp) or pAp <= 0.0:
+            self.lib.c3d8_matvec(g0.nx, g0.ny, g0.nz, ke_p, e_p, _dptr(p), _dptr(Ap), fmask_p)
+            pAp = self.lib.c3d8_dot(ndof, _dptr(p), _dptr(Ap))
+            if not math.isfinite(pAp) or pAp <= 0.0:
                 return None
             alpha = rz / pAp
-            u += alpha * p
-            r -= alpha * Ap
+            r_norm2 = self.lib.c3d8_pcg_axpy_norm2(ndof, alpha, _dptr(p), _dptr(Ap), _dptr(u), _dptr(r))
 
-            r_norm = float(np.linalg.norm(r))
-            if r_norm <= tol_abs:
+            if r_norm2 <= tol_abs2:
                 # check true residual against K u - b to guard against drift
-                self.matvec(u, Ap)
-                true_rel = float(np.linalg.norm(b - Ap) / b_norm)
+                self.lib.c3d8_matvec(g0.nx, g0.ny, g0.nz, ke_p, e_p, _dptr(u), _dptr(Ap), fmask_p)
+                true_norm2 = self.lib.c3d8_sub_norm2(ndof, _dptr(b), _dptr(Ap), _dptr(r))
+                true_rel = math.sqrt(true_norm2) / b_norm
                 if true_rel <= max(1e-5, 5.0 * rtol):
-                    return u, it, true_rel
-                r = b - Ap
+                    return u.copy(), it, true_rel
 
             self._v_cycle(0, r, z)
-            rz_new = float(np.dot(r, z))
-            if not np.isfinite(rz_new) or rz_new <= 0.0:
+            rz_new = self.lib.c3d8_dot(ndof, _dptr(r), _dptr(z))
+            if not math.isfinite(rz_new) or rz_new <= 0.0:
                 return None
-            p *= rz_new / rz
-            p += z
+            beta = rz_new / rz
+            self.lib.c3d8_pcg_xpby(ndof, beta, _dptr(z), _dptr(p))
             rz = rz_new
 
         return None
