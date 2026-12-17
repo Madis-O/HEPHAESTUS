@@ -24,7 +24,7 @@ from hephaestus.modules.structural.fea import (
     FEASolver,
     PreconditionerCache,
     build_load_vectors,
-    fixed_dofs_for_boundary,
+    fixed_dofs_for_spec,
 )
 from hephaestus.modules.structural.filter import DensityFilter, heaviside_project
 from hephaestus.modules.structural.mma import MMAOptimizer
@@ -189,8 +189,11 @@ def _build_passive_masks(
     grid: VoxelGrid, spec: Spec
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """return (passive_solid, passive_void, clamp_elems, load_elems, stress_mask)."""
-    clamp_elems = grid.boundary_elements(spec.boundary)
-    clamp_nodes = grid.boundary_nodes(spec.boundary)
+    solid_bnds = [b for b in spec.all_boundaries() if b.is_solid_clamp]
+    if solid_bnds:
+        clamp_elems = np.unique(np.concatenate([grid.boundary_elements(b) for b in solid_bnds]))
+    else:
+        clamp_elems = grid.boundary_elements(spec.boundary)
 
     load_nodes: set[int] = set()
     for lc in spec.loads:
@@ -199,7 +202,8 @@ def _build_passive_masks(
     load_elems = np.flatnonzero(np.isin(grid.elem_nodes, list(load_nodes)).any(axis=1))
 
     passive_solid = np.zeros(grid.n_elem, dtype=bool)
-    passive_solid[clamp_elems] = True
+    if solid_bnds:
+        passive_solid[clamp_elems] = True
     passive_solid[load_elems] = True
     for prim in spec.keep_in:
         passive_solid |= grid.region_elements(prim)
@@ -214,8 +218,11 @@ def _build_passive_masks(
     if any(lc.region == "bore" for lc in spec.loads):
         passive_solid &= ~(passive_void & np.isin(np.arange(grid.n_elem), load_elems))
         load_elems = load_elems[~passive_void[load_elems]]  # or the island check calls the hole "detached"
-    if spec.boundary.region == "bore":
-        passive_solid &= ~(passive_void & np.isin(np.arange(grid.n_elem), clamp_elems))
+    if any(b.region == "bore" for b in solid_bnds):
+        bore_elems = np.unique(np.concatenate([grid.boundary_elements(b) for b in solid_bnds if b.region == "bore"]))
+        passive_solid &= ~(passive_void & np.isin(np.arange(grid.n_elem), bore_elems))
+        clamp_elems = clamp_elems[~passive_void[clamp_elems]]
+    elif not solid_bnds:
         clamp_elems = clamp_elems[~passive_void[clamp_elems]]
     overlap = passive_solid & passive_void
     if np.any(overlap):
@@ -225,7 +232,6 @@ def _build_passive_masks(
 
     # stress evaluation excludes void cutouts and the exact clamped/loaded elements themselves
     # (no wide 1-ring buffer so MMA can't sneak a hot thin neck just outside the BC elements)
-    _ = clamp_nodes
     is_bc = np.isin(np.arange(grid.n_elem), clamp_elems) | np.isin(np.arange(grid.n_elem), load_elems)
     stress_mask = (~passive_void) & (~is_bc)
     if not np.any(stress_mask):
@@ -293,7 +299,7 @@ def run_simp(
     opt_cfg = spec.optimize
     grid = VoxelGrid(ds.nx, ds.ny, ds.nz, ds.voxel_mm)
     fea = FEASolver(grid, spec.material.nu)
-    fixed_dofs = fixed_dofs_for_boundary(grid, spec.boundary)
+    fixed_dofs = fixed_dofs_for_spec(grid, spec)
 
     load_pairs = build_load_vectors(grid, spec.loads)
     load_vectors = [fk for _, fk in load_pairs]
@@ -658,8 +664,9 @@ def run_simp(
             load_elems=load_elems,
             stress_mask=stress_mask,
             ke_unit=fea.ke_unit,
-            fixed_nodes=grid.boundary_nodes(spec.boundary),
+            fixed_nodes=np.unique(fixed_dofs // 3),
             load_vectors=load_vectors,
+            fixed_dofs=fixed_dofs,
         )
         rho_phys = rf.rho_phys
         rf_rounds = rf.rounds_run

@@ -25,7 +25,7 @@ from hephaestus.core.spec import SpecError, load_spec
 from hephaestus.core.stl import audit_stl_file, export_watertight_stl
 from hephaestus.core.sweep import run_pareto_sweep
 from hephaestus.modules.structural.calculix import ccx_version, find_ccx, has_ccx
-from hephaestus.modules.structural.fea import FEASolver
+from hephaestus.modules.structural.fea import FEASolver, fixed_dofs_for_spec
 from hephaestus.modules.structural.gate import run_validation_gate
 from hephaestus.modules.structural.mgcg import mgcg_status
 from hephaestus.modules.structural.simp import OptimizationError, _build_passive_masks, run_simp
@@ -324,7 +324,7 @@ def inspect_spec(spec_path: str | Path) -> dict[str, Any]:
             passive_solid, passive_void, _, _, _ = _build_passive_masks(grid, spec)
             n_loads = len(spec.loads)
         n_dofs = grid.n_dof
-        n_free = n_dofs - 3 * len(grid.boundary_nodes(spec.boundary))
+        n_free = n_dofs - len(fixed_dofs_for_spec(grid, spec))
         if n_free <= FEASolver.DIRECT_DOF_CUTOFF:
             solver_choice = "direct(splu)"
             est_ram_mb = round(max(40.0, n_free * 0.018), 1)

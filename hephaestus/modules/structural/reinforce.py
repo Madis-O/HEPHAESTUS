@@ -57,6 +57,7 @@ def solve_solid_only_vm(
     fixed_nodes: np.ndarray,
     load_vectors: list[np.ndarray] | tuple[np.ndarray, ...],
     ke_unit: np.ndarray,
+    fixed_dofs: np.ndarray | None = None,
 ) -> tuple[np.ndarray, list[np.ndarray]]:
     """solve pure-solid C3D8 FEA (zero void elements) and return max 8-GP von Mises per voxel."""
     active_elems = np.flatnonzero(solid_mask)
@@ -81,16 +82,25 @@ def solve_solid_only_vm(
     K_sub = sparse.coo_matrix((vals, (rows, cols)), shape=(n_sub_dof, n_sub_dof)).tocsr()
     K_sub.sum_duplicates()
 
-    fix_local_nodes = g2l[fixed_nodes]
-    fix_local_nodes = fix_local_nodes[fix_local_nodes >= 0]
-    if len(fix_local_nodes) == 0:
-        raise ValueError("solid_mask contains zero clamped boundary nodes")
+    if fixed_dofs is not None:
+        fdofs = np.asarray(fixed_dofs, dtype=np.int64)
+        orig_n = fdofs // 3
+        local_n = g2l[orig_n]
+        valid = local_n >= 0
+        if not np.any(valid):
+            raise ValueError("solid_mask contains zero clamped boundary DOFs")
+        fixed_dofs_sub = np.unique(3 * local_n[valid] + (fdofs[valid] % 3))
+    else:
+        fix_local_nodes = g2l[fixed_nodes]
+        fix_local_nodes = fix_local_nodes[fix_local_nodes >= 0]
+        if len(fix_local_nodes) == 0:
+            raise ValueError("solid_mask contains zero clamped boundary nodes")
 
-    fixed_dofs_sub = np.empty(3 * len(fix_local_nodes), dtype=np.int64)
-    fixed_dofs_sub[0::3] = 3 * fix_local_nodes
-    fixed_dofs_sub[1::3] = 3 * fix_local_nodes + 1
-    fixed_dofs_sub[2::3] = 3 * fix_local_nodes + 2
-    fixed_dofs_sub.sort()
+        fixed_dofs_sub = np.empty(3 * len(fix_local_nodes), dtype=np.int64)
+        fixed_dofs_sub[0::3] = 3 * fix_local_nodes
+        fixed_dofs_sub[1::3] = 3 * fix_local_nodes + 1
+        fixed_dofs_sub[2::3] = 3 * fix_local_nodes + 2
+        fixed_dofs_sub.sort()
 
     free_mask = np.ones(n_sub_dof, dtype=bool)
     free_mask[fixed_dofs_sub] = False
@@ -347,6 +357,7 @@ def reinforce_solid_hotspots(
     ke_unit: np.ndarray,
     fixed_nodes: np.ndarray,
     load_vectors: list[np.ndarray] | tuple[np.ndarray, ...],
+    fixed_dofs: np.ndarray | None = None,
 ) -> ReinforceReport:
     """closed-loop solid-only FEA stress reinforcement (add for min_mass, monotone swap for fixed volume)."""
     t0 = time.perf_counter()
@@ -360,7 +371,9 @@ def reinforce_solid_hotspots(
     yield_mpa = spec.material.yield_mpa
 
     solid = (rho_phys >= 0.5).copy()
-    vm_elem, _ = solve_solid_only_vm(grid, solid, E0, nu, fixed_nodes, load_vectors, ke_unit)
+    vm_elem, _ = solve_solid_only_vm(
+        grid, solid, E0, nu, fixed_nodes, load_vectors, ke_unit, fixed_dofs=fixed_dofs
+    )
 
     init_global_vm = float(np.max(vm_elem[solid]))
     init_sf = yield_mpa / init_global_vm if init_global_vm > 0.0 else float("inf")
@@ -438,7 +451,9 @@ def reinforce_solid_hotspots(
                 voxels_added += len(picked_arr)
                 rounds_run = rnd
 
-                vm_elem, _ = solve_solid_only_vm(grid, solid, E0, nu, fixed_nodes, load_vectors, ke_unit)
+                vm_elem, _ = solve_solid_only_vm(
+                    grid, solid, E0, nu, fixed_nodes, load_vectors, ke_unit, fixed_dofs=fixed_dofs
+                )
                 peak_vm = float(np.max(vm_elem[solid]))
                 if peak_vm <= target_vm:
                     target_met = True
@@ -506,7 +521,7 @@ def reinforce_solid_hotspots(
                             continue
 
                         trial_vm, _ = solve_solid_only_vm(
-                            grid, trial, E0, nu, fixed_nodes, load_vectors, ke_unit
+                            grid, trial, E0, nu, fixed_nodes, load_vectors, ke_unit, fixed_dofs=fixed_dofs
                         )
                         trial_int = trial & stress_mask
                         new_peak = float(np.max(trial_vm[trial_int])) if np.any(trial_int) else float(np.max(trial_vm[trial]))

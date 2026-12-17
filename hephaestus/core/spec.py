@@ -59,6 +59,12 @@ class Boundary:
     axis: str = "z"
     radius_mm: float = 0.0
     spans_mm: tuple[tuple[float, float], ...] = ()
+    fixed_axes: tuple[str, ...] = ("x", "y", "z")
+    keep_solid: bool | None = None
+
+    @property
+    def is_solid_clamp(self) -> bool:
+        return bool(self.keep_solid) if self.keep_solid is not None else (len(self.fixed_axes) == 3)
 
 
 @dataclass(frozen=True)
@@ -154,6 +160,10 @@ class Spec:
     heat_loads: tuple[HeatLoad, ...] = ()
     keep_in: tuple[RegionPrimitive, ...] = ()
     keep_out: tuple[RegionPrimitive, ...] = ()
+    extra_boundaries: tuple[Boundary, ...] = ()
+
+    def all_boundaries(self) -> tuple[Boundary, ...]:
+        return (self.boundary, *self.extra_boundaries)
 
 
 def _vec3(val: object, label: str) -> tuple[float, float, float]:
@@ -257,6 +267,102 @@ def _divides_cleanly(total_mm: float, step_mm: float, axis_name: str) -> int:
     return n
 
 
+def _parse_boundary_table(bnd_raw: dict, label: str) -> Boundary:
+    bnd_region = str(bnd_raw.get("region", "face")).strip()
+    if bnd_region not in VALID_BOUNDARY_REGIONS:
+        raise SpecError(
+            f"{label}.region must be one of {sorted(VALID_BOUNDARY_REGIONS)}, got {bnd_region!r}"
+        )
+    sink_temp_raw = bnd_raw.get("sink_temp_c", 25.0)
+    if isinstance(sink_temp_raw, bool) or not isinstance(sink_temp_raw, (int, float)):
+        raise SpecError(f"{label}.sink_temp_c must be a number, got {sink_temp_raw!r}")
+    sink_temp_c = float(sink_temp_raw)
+    if not math.isfinite(sink_temp_c):
+        raise SpecError(f"{label}.sink_temp_c must be finite, got {sink_temp_raw!r}")
+
+    if "fixed_axes" in bnd_raw:
+        fa_raw = bnd_raw["fixed_axes"]
+        if not isinstance(fa_raw, list) or not fa_raw:
+            raise SpecError(f"{label}.fixed_axes must be a non-empty list of 'x', 'y', 'z'")
+        seen_axes: set[str] = set()
+        for ax in fa_raw:
+            s = str(ax).strip()
+            if s not in VALID_AXES:
+                raise SpecError(f"{label}.fixed_axes entries must be 'x', 'y', or 'z', got {ax!r}")
+            if s in seen_axes:
+                raise SpecError(f"{label}.fixed_axes contains duplicate axis {s!r}")
+            seen_axes.add(s)
+        fixed_axes = tuple(a for a in ("x", "y", "z") if a in seen_axes)
+    else:
+        fixed_axes = ("x", "y", "z")
+
+    keep_solid: bool | None = None
+    if "keep_solid" in bnd_raw:
+        ks_raw = bnd_raw["keep_solid"]
+        if not isinstance(ks_raw, bool):
+            raise SpecError(f"{label}.keep_solid must be a boolean, got {ks_raw!r}")
+        keep_solid = ks_raw
+
+    fixed_face = ""
+    bnd_bmin: tuple[float, float, float] | None = None
+    bnd_bmax: tuple[float, float, float] | None = None
+    ring_c: tuple[float, float, float] | None = None
+    ring_axis = "z"
+    ring_r: tuple[float, float] | None = None
+    bnd_center: tuple[float, float, float] | None = None
+    bnd_axis = "z"
+    bnd_radius = 0.0
+    bnd_spans: tuple[tuple[float, float], ...] = ()
+
+    if bnd_region == "bore":
+        for bad_key in ("box_min_mm", "box_max_mm", "ring_center_mm", "ring_r_mm"):
+            if bad_key in bnd_raw:
+                raise SpecError(f"{label}.{bad_key} is not valid when {label}.region='bore'")
+        bnd_center = _vec3(bnd_raw.get("center_mm"), f"{label}.center_mm")
+        bnd_axis = str(bnd_raw.get("axis", "")).strip()
+        if bnd_axis not in VALID_AXES:
+            raise SpecError(f"{label}.axis must be x, y or z for a bore boundary, got {bnd_axis!r}")
+        bnd_radius = _pos_float(bnd_raw.get("radius_mm"), f"{label}.radius_mm")
+        spans_raw = bnd_raw.get("spans_mm", [])
+        if not isinstance(spans_raw, list) or any(
+            not isinstance(s, list) or len(s) != 2 or float(s[0]) >= float(s[1]) for s in spans_raw
+        ):
+            raise SpecError(f"{label}.spans_mm must be a list of [lo, hi] pairs with lo < hi")
+        bnd_spans = tuple((float(s[0]), float(s[1])) for s in spans_raw)
+    else:
+        fixed_face = str(bnd_raw.get("fixed_face", "")).strip()
+        if fixed_face not in VALID_FACES:
+            raise SpecError(
+                f"{label}.fixed_face must be one of {sorted(VALID_FACES)}, got {fixed_face!r}"
+            )
+        bnd_bmin = _vec3(bnd_raw["box_min_mm"], f"{label}.box_min_mm") if "box_min_mm" in bnd_raw else None
+        bnd_bmax = _vec3(bnd_raw["box_max_mm"], f"{label}.box_max_mm") if "box_max_mm" in bnd_raw else None
+        if (bnd_bmin is None) != (bnd_bmax is None):
+            raise SpecError(f"{label} must set both box_min_mm and box_max_mm together")
+        if bnd_bmin is not None and bnd_bmax is not None:
+            for a, lo, hi in zip(("x", "y", "z"), bnd_bmin, bnd_bmax):
+                if lo > hi:
+                    raise SpecError(f"{label}.box_min_mm.{a} ({lo}) must be <= box_max_mm.{a} ({hi})")
+        ring_c = _vec3(bnd_raw["ring_center_mm"], f"{label}.ring_center_mm") if "ring_center_mm" in bnd_raw else None
+        ring_axis = str(bnd_raw.get("ring_axis", "z")).strip()
+        if ring_c is not None:
+            if ring_axis not in VALID_AXES:
+                raise SpecError(f"{label}.ring_axis must be x, y or z, got {ring_axis!r}")
+            rr = bnd_raw.get("ring_r_mm")
+            if not isinstance(rr, list) or len(rr) != 2 or not (0.0 <= float(rr[0]) < float(rr[1])):
+                raise SpecError(f"{label}.ring_r_mm must be [r_in, r_out] with 0 <= r_in < r_out, got {rr!r}")
+            ring_r = (float(rr[0]), float(rr[1]))
+        elif "ring_r_mm" in bnd_raw:
+            raise SpecError(f"{label}.ring_r_mm needs {label}.ring_center_mm")
+
+    return Boundary(
+        fixed_face=fixed_face, box_min_mm=bnd_bmin, box_max_mm=bnd_bmax, sink_temp_c=sink_temp_c,
+        ring_center_mm=ring_c, ring_axis=ring_axis, ring_r_mm=ring_r,
+        region=bnd_region, center_mm=bnd_center, axis=bnd_axis, radius_mm=bnd_radius, spans_mm=bnd_spans,
+        fixed_axes=fixed_axes, keep_solid=keep_solid,
+    )
+
+
 def load_spec(path: str | Path) -> Spec:
     """load and strictly validate a TOML spec file; fails loud on anything sketchy."""
     p = Path(path)
@@ -336,75 +442,17 @@ def load_spec(path: str | Path) -> Spec:
     )
 
     bnd_raw = _require_section(raw, "boundary")
-    bnd_region = str(bnd_raw.get("region", "face")).strip()
-    if bnd_region not in VALID_BOUNDARY_REGIONS:
-        raise SpecError(
-            f"boundary.region must be one of {sorted(VALID_BOUNDARY_REGIONS)}, got {bnd_region!r}"
-        )
-    sink_temp_raw = bnd_raw.get("sink_temp_c", 25.0)
-    if isinstance(sink_temp_raw, bool) or not isinstance(sink_temp_raw, (int, float)):
-        raise SpecError(f"boundary.sink_temp_c must be a number, got {sink_temp_raw!r}")
-    sink_temp_c = float(sink_temp_raw)
-    if not math.isfinite(sink_temp_c):
-        raise SpecError(f"boundary.sink_temp_c must be finite, got {sink_temp_raw!r}")
+    boundary = _parse_boundary_table(bnd_raw, "boundary")
+    fixed_face = boundary.fixed_face
 
-    fixed_face = ""
-    bnd_bmin: tuple[float, float, float] | None = None
-    bnd_bmax: tuple[float, float, float] | None = None
-    ring_c: tuple[float, float, float] | None = None
-    ring_axis = "z"
-    ring_r: tuple[float, float] | None = None
-    bnd_center: tuple[float, float, float] | None = None
-    bnd_axis = "z"
-    bnd_radius = 0.0
-    bnd_spans: tuple[tuple[float, float], ...] = ()
-
-    if bnd_region == "bore":
-        for bad_key in ("box_min_mm", "box_max_mm", "ring_center_mm", "ring_r_mm"):
-            if bad_key in bnd_raw:
-                raise SpecError(f"boundary.{bad_key} is not valid when boundary.region='bore'")
-        bnd_center = _vec3(bnd_raw.get("center_mm"), "boundary.center_mm")
-        bnd_axis = str(bnd_raw.get("axis", "")).strip()
-        if bnd_axis not in VALID_AXES:
-            raise SpecError(f"boundary.axis must be x, y or z for a bore boundary, got {bnd_axis!r}")
-        bnd_radius = _pos_float(bnd_raw.get("radius_mm"), "boundary.radius_mm")
-        spans_raw = bnd_raw.get("spans_mm", [])
-        if not isinstance(spans_raw, list) or any(
-            not isinstance(s, list) or len(s) != 2 or float(s[0]) >= float(s[1]) for s in spans_raw
-        ):
-            raise SpecError("boundary.spans_mm must be a list of [lo, hi] pairs with lo < hi")
-        bnd_spans = tuple((float(s[0]), float(s[1])) for s in spans_raw)
-    else:
-        fixed_face = str(bnd_raw.get("fixed_face", "")).strip()
-        if fixed_face not in VALID_FACES:
-            raise SpecError(
-                f"boundary.fixed_face must be one of {sorted(VALID_FACES)}, got {fixed_face!r}"
-            )
-        bnd_bmin = _vec3(bnd_raw["box_min_mm"], "boundary.box_min_mm") if "box_min_mm" in bnd_raw else None
-        bnd_bmax = _vec3(bnd_raw["box_max_mm"], "boundary.box_max_mm") if "box_max_mm" in bnd_raw else None
-        if (bnd_bmin is None) != (bnd_bmax is None):
-            raise SpecError("boundary must set both box_min_mm and box_max_mm together")
-        if bnd_bmin is not None and bnd_bmax is not None:
-            for a, lo, hi in zip(("x", "y", "z"), bnd_bmin, bnd_bmax):
-                if lo > hi:
-                    raise SpecError(f"boundary.box_min_mm.{a} ({lo}) must be <= box_max_mm.{a} ({hi})")
-        ring_c = _vec3(bnd_raw["ring_center_mm"], "boundary.ring_center_mm") if "ring_center_mm" in bnd_raw else None
-        ring_axis = str(bnd_raw.get("ring_axis", "z")).strip()
-        if ring_c is not None:
-            if ring_axis not in VALID_AXES:
-                raise SpecError(f"boundary.ring_axis must be x, y or z, got {ring_axis!r}")
-            rr = bnd_raw.get("ring_r_mm")
-            if not isinstance(rr, list) or len(rr) != 2 or not (0.0 <= float(rr[0]) < float(rr[1])):
-                raise SpecError(f"boundary.ring_r_mm must be [r_in, r_out] with 0 <= r_in < r_out, got {rr!r}")
-            ring_r = (float(rr[0]), float(rr[1]))
-        elif "ring_r_mm" in bnd_raw:
-            raise SpecError("boundary.ring_r_mm needs boundary.ring_center_mm")
-
-    boundary = Boundary(
-        fixed_face=fixed_face, box_min_mm=bnd_bmin, box_max_mm=bnd_bmax, sink_temp_c=sink_temp_c,
-        ring_center_mm=ring_c, ring_axis=ring_axis, ring_r_mm=ring_r,
-        region=bnd_region, center_mm=bnd_center, axis=bnd_axis, radius_mm=bnd_radius, spans_mm=bnd_spans,
-    )
+    extra_raw = raw.get("extra_boundaries", [])
+    if not isinstance(extra_raw, list):
+        raise SpecError("extra_boundaries must be an array of [[extra_boundaries]] tables")
+    extra_boundaries: list[Boundary] = []
+    for i, item in enumerate(extra_raw):
+        if not isinstance(item, dict):
+            raise SpecError(f"extra_boundaries[{i}] must be a table")
+        extra_boundaries.append(_parse_boundary_table(item, f"extra_boundaries[{i}]"))
 
     loads: list[LoadCase] = []
     group_weights: dict[str, float] = {}
@@ -423,7 +471,7 @@ def load_spec(path: str | Path) -> Spec:
                 face = ""  # bore loads sit on a pin hole, not a box face
             elif face not in VALID_FACES:
                 raise SpecError(f"loads[{i}].face must be one of {sorted(VALID_FACES)}, got {face!r}")
-            if fixed_face and face == fixed_face:
+            if fixed_face and face == fixed_face and boundary.fixed_axes == ("x", "y", "z"):
                 raise SpecError(
                     f"loads[{i}].face ({face}) is the clamped face — force would vanish into the wall"
                 )
@@ -722,4 +770,5 @@ def load_spec(path: str | Path) -> Spec:
         heat_loads=tuple(heat_loads),
         keep_in=keep_in,
         keep_out=keep_out,
+        extra_boundaries=tuple(extra_boundaries),
     )

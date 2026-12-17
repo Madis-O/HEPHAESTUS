@@ -13,7 +13,7 @@ from scipy import sparse
 from scipy.sparse import linalg as spla
 
 from hephaestus.core.grid import VoxelGrid
-from hephaestus.core.spec import Boundary, LoadCase
+from hephaestus.core.spec import Boundary, LoadCase, Spec
 from hephaestus.modules.structural.element import stiffness_matrix_unit
 from hephaestus.modules.structural.mgcg import MGCGSolver
 
@@ -46,14 +46,19 @@ class PreconditionerCache:
         self.age = 0
 
 
-def fixed_dofs_for_nodes(nodes: np.ndarray) -> np.ndarray:
-    """clamp all 3 translational DOFs (ux, uy, uz) on a given node array."""
-    dofs = np.empty(3 * len(nodes), dtype=np.int64)
-    dofs[0::3] = 3 * nodes
-    dofs[1::3] = 3 * nodes + 1
-    dofs[2::3] = 3 * nodes + 2
-    dofs.sort()
-    return dofs
+_AXIS_TO_COMP = {"x": 0, "y": 1, "z": 2}
+
+
+def fixed_dofs_for_nodes(
+    nodes: np.ndarray, axes: tuple[str, ...] = ("x", "y", "z")
+) -> np.ndarray:
+    """clamp selected translational DOFs (ux, uy, uz) on a given node array."""
+    node_arr = np.asarray(nodes, dtype=np.int64)
+    if len(node_arr) == 0:
+        return np.empty(0, dtype=np.int64)
+    comps = np.array([_AXIS_TO_COMP[a] for a in axes], dtype=np.int64)
+    dofs = (3 * node_arr[:, None] + comps[None, :]).ravel()
+    return np.unique(dofs)
 
 
 def fixed_dofs_for_face(grid: VoxelGrid, fixed_face: str) -> np.ndarray:
@@ -62,8 +67,14 @@ def fixed_dofs_for_face(grid: VoxelGrid, fixed_face: str) -> np.ndarray:
 
 
 def fixed_dofs_for_boundary(grid: VoxelGrid, boundary: Boundary) -> np.ndarray:
-    """clamp all 3 translational DOFs on boundary nodes (supports partial box clamps)."""
-    return fixed_dofs_for_nodes(grid.boundary_nodes(boundary))
+    """clamp selected translational DOFs on boundary nodes (supports partial box clamps and rollers)."""
+    return fixed_dofs_for_nodes(grid.boundary_nodes(boundary), boundary.fixed_axes)
+
+
+def fixed_dofs_for_spec(grid: VoxelGrid, spec: Spec) -> np.ndarray:
+    """collect unique fixed DOFs across [boundary] and any [[extra_boundaries]]."""
+    parts = [fixed_dofs_for_boundary(grid, b) for b in spec.all_boundaries()]
+    return np.unique(np.concatenate(parts)) if len(parts) > 1 else parts[0]
 
 
 def _bore_load_vector(grid: VoxelGrid, lc: LoadCase) -> np.ndarray:

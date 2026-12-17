@@ -10,7 +10,7 @@ import numpy as np
 from hephaestus.core.grid import VoxelGrid
 from hephaestus.core.spec import Spec
 from hephaestus.modules.structural.calculix import run_ccx_subset
-from hephaestus.modules.structural.fea import FEASolver, build_load_vectors, fixed_dofs_for_boundary
+from hephaestus.modules.structural.fea import FEASolver, build_load_vectors, fixed_dofs_for_spec
 from hephaestus.modules.structural.simp import SimpResult
 
 
@@ -43,8 +43,8 @@ def verify_optimized_with_calculix(
     E_final = E_min + (simp_res.rho_phys**p_end) * (E0 - E_min)
 
     fea = FEASolver(grid, spec.material.nu)
-    fixed_nodes = grid.boundary_nodes(spec.boundary)
-    fixed_dofs = fixed_dofs_for_boundary(grid, spec.boundary)
+    fixed_dofs = fixed_dofs_for_spec(grid, spec)
+    fixed_nodes = np.unique(fixed_dofs // 3)
     load_pairs = build_load_vectors(grid, spec.loads)
     load_vecs = [fk for _, fk in load_pairs]
     heph_results = fea.solve_many(E_final, load_vecs, fixed_dofs, solver="auto", rtol=1e-7)
@@ -67,6 +67,7 @@ def verify_optimized_with_calculix(
             tip_face=lc.face,
             fixed_nodes_0=fixed_nodes,
             tip_nodes_0=tip_nodes,
+            fixed_dofs_0=fixed_dofs,
         )
         total_ccx_s += ccx_sub.runtime_s
 

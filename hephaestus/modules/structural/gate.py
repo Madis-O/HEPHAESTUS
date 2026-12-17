@@ -102,10 +102,12 @@ def run_validation_gate(spec: Spec) -> GateReport:
     if (
         spec.boundary.region == "bore"
         or spec.boundary.ring_center_mm is not None
+        or spec.boundary.fixed_axes != ("x", "y", "z")
+        or len(spec.extra_boundaries) > 0
         or any(lc.region == "bore" for lc in spec.loads)
     ):
         raise ValidationGateError(
-            "gate is a cantilever beam check, it can't judge ring clamps or bore loads. run with --skip-gate"
+            "gate is a cantilever beam check, it can't judge ring clamps, roller BCs, or bore loads. run with --skip-gate"
         )
     ds = spec.design_space
     grid = VoxelGrid(ds.nx, ds.ny, ds.nz, ds.voxel_mm)

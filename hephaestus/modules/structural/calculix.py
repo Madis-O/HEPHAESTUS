@@ -115,6 +115,36 @@ def _write_id_set(lines: list[str], ids_1based: np.ndarray) -> None:
         lines.append(", ".join(arr[i : i + 8]))
 
 
+def _bc_nset_and_boundary_lines(
+    fixed_nodes_0: np.ndarray, fixed_dofs_0: np.ndarray | None = None
+) -> tuple[list[str], list[str]]:
+    """Build *NSET and *BOUNDARY lines, supporting per-axis DOFs cleanly."""
+    nset_lines: list[str] = []
+    bnd_lines: list[str] = []
+    if fixed_dofs_0 is None:
+        nset_lines.append("*NSET, NSET=NFIX")
+        _write_id_set(nset_lines, fixed_nodes_0 + 1)
+        bnd_lines.append("NFIX, 1, 3, 0.0")
+        return nset_lines, bnd_lines
+
+    dofs = np.unique(np.asarray(fixed_dofs_0, dtype=np.int64))
+    nodes_x = np.unique(dofs[dofs % 3 == 0] // 3)
+    nodes_y = np.unique(dofs[dofs % 3 == 1] // 3)
+    nodes_z = np.unique(dofs[dofs % 3 == 2] // 3)
+    if len(nodes_x) > 0 and np.array_equal(nodes_x, nodes_y) and np.array_equal(nodes_x, nodes_z):
+        nset_lines.append("*NSET, NSET=NFIX")
+        _write_id_set(nset_lines, nodes_x + 1)
+        bnd_lines.append("NFIX, 1, 3, 0.0")
+        return nset_lines, bnd_lines
+
+    for comp, nset_name, nodes in ((1, "NFIX_X", nodes_x), (2, "NFIX_Y", nodes_y), (3, "NFIX_Z", nodes_z)):
+        if len(nodes) > 0:
+            nset_lines.append(f"*NSET, NSET={nset_name}")
+            _write_id_set(nset_lines, nodes + 1)
+            bnd_lines.append(f"{nset_name}, {comp}, {comp}, 0.0")
+    return nset_lines, bnd_lines
+
+
 def write_inp(
     inp_path: Path,
     grid: VoxelGrid,
@@ -123,6 +153,7 @@ def write_inp(
     fixed_nodes_0: np.ndarray,
     f_global: np.ndarray,
     tip_nodes_0: np.ndarray,
+    fixed_dofs_0: np.ndarray | None = None,
 ) -> None:
     """write a C3D8 CalculiX deck with identical nodes, elements, BCs, and nodal loads."""
     lines: list[str] = [
@@ -143,8 +174,8 @@ def write_inp(
             f"{eid0 + 1}, {n[0]}, {n[1]}, {n[2]}, {n[3]}, {n[4]}, {n[5]}, {n[6]}, {n[7]}"
         )
 
-    lines.append("*NSET, NSET=NFIX")
-    _write_id_set(lines, fixed_nodes_0 + 1)
+    nset_lines, bnd_lines = _bc_nset_and_boundary_lines(fixed_nodes_0, fixed_dofs_0=fixed_dofs_0)
+    lines.extend(nset_lines)
 
     lines.append("*NSET, NSET=NTIP")
     _write_id_set(lines, tip_nodes_0 + 1)
@@ -156,7 +187,7 @@ def write_inp(
             f"{E_mpa:.12g}, {nu:.12g}",
             "*SOLID SECTION, ELSET=EALL, MATERIAL=MAT",
             "*BOUNDARY",
-            "NFIX, 1, 3, 0.0",
+            *bnd_lines,
             "*STEP",
             "*STATIC",
             "*CLOAD",
@@ -310,6 +341,7 @@ def run_ccx_subset(
     tip_face: str,
     fixed_nodes_0: np.ndarray | None = None,
     tip_nodes_0: np.ndarray | None = None,
+    fixed_dofs_0: np.ndarray | None = None,
 ) -> SubsetCCXResult:
     """run CalculiX on ONLY the active solid voxels (zero 1e-9 void elements) as a true physics audit."""
     from hephaestus.modules.structural.element import von_mises
@@ -324,10 +356,19 @@ def run_ccx_subset(
     remap = np.full(grid.n_nodes, -1, dtype=np.int64)
     remap[active_nodes] = np.arange(len(active_nodes), dtype=np.int64)
 
-    fixed_orig = grid.face_nodes(fixed_face) if fixed_nodes_0 is None else fixed_nodes_0
-    fixed_sub = remap[fixed_orig[remap[fixed_orig] >= 0]]
-    if len(fixed_sub) == 0:
-        raise CalculiXError("no active solid nodes on fixed_face for CalculiX verify")
+    if fixed_dofs_0 is not None:
+        orig_nodes = np.asarray(fixed_dofs_0, dtype=np.int64) // 3
+        valid = remap[orig_nodes] >= 0
+        if not np.any(valid):
+            raise CalculiXError("no active solid boundary DOFs for CalculiX verify")
+        sub_dofs = np.unique(3 * remap[orig_nodes[valid]] + (np.asarray(fixed_dofs_0, dtype=np.int64)[valid] % 3))
+        nset_lines, bnd_lines = _bc_nset_and_boundary_lines(np.empty(0, dtype=np.int64), fixed_dofs_0=sub_dofs)
+    else:
+        fixed_orig = grid.face_nodes(fixed_face) if fixed_nodes_0 is None else fixed_nodes_0
+        fixed_sub = remap[fixed_orig[remap[fixed_orig] >= 0]]
+        if len(fixed_sub) == 0:
+            raise CalculiXError("no active solid nodes on fixed_face for CalculiX verify")
+        nset_lines, bnd_lines = _bc_nset_and_boundary_lines(fixed_sub, fixed_dofs_0=None)
 
     tip_orig = grid.face_nodes(tip_face) if tip_nodes_0 is None else tip_nodes_0
     tip_sub = remap[tip_orig[remap[tip_orig] >= 0]]
@@ -358,8 +399,7 @@ def run_ccx_subset(
             f"{eid0 + 1}, {n[0]}, {n[1]}, {n[2]}, {n[3]}, {n[4]}, {n[5]}, {n[6]}, {n[7]}"
         )
 
-    lines.append("*NSET, NSET=NFIX")
-    _write_id_set(lines, fixed_sub + 1)
+    lines.extend(nset_lines)
     lines.append("*NSET, NSET=NTIP")
     _write_id_set(lines, tip_sub + 1)
     lines.extend(
@@ -369,7 +409,7 @@ def run_ccx_subset(
             f"{E_mpa:.12g}, {nu:.12g}",
             "*SOLID SECTION, ELSET=EALL, MATERIAL=MAT",
             "*BOUNDARY",
-            "NFIX, 1, 3, 0.0",
+            *bnd_lines,
             "*STEP",
             "*STATIC",
             "*CLOAD",
