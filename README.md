@@ -52,7 +52,7 @@ cd HEPHAESTUS
 python3 install.py        # Windows: python install.py
 ```
 
-This sets up `~/.hephaestus`, compiles the C99 kernel if you have a compiler, and offers to add `hephaestus` to your `PATH` (`--add-path` / `--no-path` to skip the prompt, `--uninstall` to wipe it).
+This sets up `~/.hephaestus`, compiles the C99 kernel if you have a compiler, and offers to add `heph` (and `hephaestus`) to your `PATH` (`--add-path` / `--no-path` to skip the prompt, `--uninstall` to wipe it).
 
 Or if you'd rather just install it into your own venv:
 
@@ -68,25 +68,27 @@ CalculiX (`ccx`, needed for `validate` and post-opt solid checks):
 
 ## Quick start
 
+Use `heph` (short alias) or `hephaestus`, both do the exact same thing:
+
 ```bash
-hephaestus doctor                                 # check compiler, OpenMP, and CalculiX
-hephaestus init --list                            # list built-in presets & materials
-hephaestus init cantilever -o part.toml --material Ti6Al4V
-hephaestus inspect part.toml                      # quick dry-run (DOFs, solver, RAM)
-hephaestus run specs/cantilever.toml              # gate -> optimize -> solid ccx verify -> STL
-hephaestus run specs/cantilever_am.toml           # 45 deg self-supporting print + Z-sym
-hephaestus run specs/mac_shin.toml --coarse-to-fine --surrogate-model auto
-hephaestus batch specs/mac_thigh.toml specs/mac_shin.toml --workers 2 --coarse-to-fine
-hephaestus sweep specs/cantilever.toml --vf 0.35,0.45 --materials Al6061-T6,Ti6Al4V
-hephaestus audit out/cantilever.stl               # check STL for leaks / bad winding
+heph doctor                                 # check compiler, OpenMP, and CalculiX
+heph init --list                            # list built-in presets & materials
+heph init cantilever -o part.toml --material Ti6Al4V
+heph inspect part.toml                      # quick dry-run (DOFs, solver, RAM)
+heph run specs/cantilever.toml              # gate -> optimize -> solid ccx verify -> STL
+heph run specs/cantilever_am.toml           # 45 deg self-supporting print + Z-sym
+heph run specs/mac_shin.toml --coarse-to-fine --surrogate-model auto
+heph batch specs/mac_thigh.toml specs/mac_shin.toml --workers 2 --coarse-to-fine
+heph sweep specs/cantilever.toml --vf 0.35,0.45 --materials Al6061-T6,Ti6Al4V
+heph audit out/cantilever.stl               # check STL for leaks / bad winding
 ```
 
 ## MCP server
 
-Ships with a zero-dependency STDIO MCP server (`hephaestus mcp`) if you want an AI tool or editor inspecting specs, running optimizations, and auditing STLs directly cus yk how it is with the current world of AI:
+Ships with a zero-dependency STDIO MCP server (`heph mcp`) if you want an AI tool or editor inspecting specs, running optimizations, and auditing STLs directly cus yk how it is with the current world of AI:
 
 ```bash
-hephaestus mcp --print-config
+heph mcp --print-config
 ```
 
 ## Layout

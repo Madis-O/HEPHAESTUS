@@ -58,15 +58,15 @@ from hephaestus.modules.thermomechanical.verify import (
     verify_tm_with_calculix,
 )
 
-HELP_EXAMPLES = """examples:
-  hephaestus doctor                                 check OS, C99/OpenMP MGCG, and CalculiX
-  hephaestus init cantilever -o specs/my_beam.toml  generate a starter spec from a preset
-  hephaestus inspect specs/cantilever.toml          instant preflight (DOFs, solver, RAM)
-  hephaestus validate specs/cantilever.toml         run CalculiX + analytical physics gate
-  hephaestus run specs/cantilever.toml              gate -> SIMP -> solid ccx verify -> STL
-  hephaestus sweep specs/cantilever.toml --vf 0.3,0.45 --materials Al6061-T6,Ti6Al4V
-  hephaestus audit out/cantilever.stl               verify binary STL has 0 leaks/bad winding
-  hephaestus mcp --print-config                     print Claude Code / Cursor MCP config
+HELP_EXAMPLES = """examples (run with `heph` or `hephaestus`):
+  heph doctor                                 check OS, C99/OpenMP MGCG, and CalculiX
+  heph init cantilever -o specs/my_beam.toml  generate a starter spec from a preset
+  heph inspect specs/cantilever.toml          instant preflight (DOFs, solver, RAM)
+  heph validate specs/cantilever.toml         run CalculiX + analytical physics gate
+  heph run specs/cantilever.toml              gate -> SIMP -> solid ccx verify -> STL
+  heph sweep specs/cantilever.toml --vf 0.3,0.45 --materials Al6061-T6,Ti6Al4V
+  heph audit out/cantilever.stl               verify binary STL has 0 leaks/bad winding
+  heph mcp --print-config                     print Claude Code / Cursor MCP config
 """
 
 
@@ -629,7 +629,7 @@ def _cmd_mcp(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="hephaestus",
-        description="HEPHAESTUS open-source generative engineering engine",
+        description="HEPHAESTUS open-source generative engineering engine (short alias: heph)",
         epilog=HELP_EXAMPLES,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )

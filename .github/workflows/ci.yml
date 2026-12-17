@@ -48,6 +48,7 @@ jobs:
       - name: Cross-platform CLI and MCP smoke test
         run: |
           hephaestus --version
+          heph --version
           python -m hephaestus --version
           hephaestus doctor --json
           hephaestus init cantilever -o ci_beam.toml

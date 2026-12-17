@@ -22,6 +22,7 @@ train = ["torch>=2.7", "onnx>=1.16", "onnxruntime>=1.18"]
 
 [project.scripts]
 hephaestus = "hephaestus.cli:main"
+heph = "hephaestus.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["hephaestus*"]

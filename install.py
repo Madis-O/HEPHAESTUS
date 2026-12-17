@@ -166,43 +166,44 @@ def install(repo_dir, editable=False, path_mode=None):
     if os.name == "nt":
         print(f"\nInstalled in {home}")
         if _on_path(scripts_dir):
-            print("Done. Run `hephaestus` from any terminal.")
+            print("Done. Run `heph` (or `hephaestus`) from any terminal.")
             return
         if _prompt_add_path(scripts_dir, path_mode):
             ok, changed = _update_windows_user_path(scripts_dir, remove=False)
             if ok:
                 status = "Added" if changed else "Already present in"
                 print(f"{status} your user PATH: {scripts_dir}")
-                print("Open a new terminal and run `hephaestus` (or run once in this PowerShell):")
-                print(f'  $env:Path = "$env:Path;{scripts_dir}"; hephaestus doctor')
+                print("Open a new terminal and run `heph` (or `hephaestus`, or run once in this PowerShell):")
+                print(f'  $env:Path = "$env:Path;{scripts_dir}"; heph doctor')
                 return
             print("Could not update user PATH automatically.")
-        print("Add this folder to your user PATH manually to run `hephaestus` from anywhere:")
+        print("Add this folder to your user PATH manually to run `heph` / `hephaestus` from anywhere:")
         print(f"  {scripts_dir}")
         return
 
     os.makedirs(bin_dir, exist_ok=True)
-    src = os.path.join(scripts_dir, "hephaestus")
-    dst = os.path.join(bin_dir, "hephaestus")
-    if os.path.lexists(dst):
-        os.unlink(dst)
-    if os.path.exists(src):
-        os.symlink(src, dst)
+    for exe_name in ("hephaestus", "heph"):
+        src = os.path.join(scripts_dir, exe_name)
+        dst = os.path.join(bin_dir, exe_name)
+        if os.path.lexists(dst):
+            os.unlink(dst)
+        if os.path.exists(src):
+            os.symlink(src, dst)
 
     print(f"\nInstalled in {home} and linked into {bin_dir}")
     if _on_path(bin_dir):
-        print("Done. Run `hephaestus doctor` from any terminal.")
+        print("Done. Run `heph doctor` from any terminal.")
         return
     if _prompt_add_path(bin_dir, path_mode):
         rc_path, changed = _add_to_posix_rc(bin_dir)
         if changed:
             print(f"Added {bin_dir} to {rc_path}.")
-            print(f"Run `source {rc_path}` or open a new terminal, then run `hephaestus doctor`.")
+            print(f"Run `source {rc_path}` or open a new terminal, then run `heph doctor`.")
             return
-        print(f"{bin_dir} is already configured in {rc_path}. Open a new terminal and run `hephaestus doctor`.")
+        print(f"{bin_dir} is already configured in {rc_path}. Open a new terminal and run `heph doctor`.")
         return
     shell_rc = _detect_shell_rc()
-    print(f"Add {bin_dir} to your PATH to run `hephaestus` from anywhere:")
+    print(f"Add {bin_dir} to your PATH to run `heph` / `hephaestus` from anywhere:")
     print(f'  echo \'export PATH="{bin_dir}:$PATH"\' >> {shell_rc} && source {shell_rc}')
 
 
@@ -211,9 +212,10 @@ def uninstall():
     if os.name == "nt":
         _update_windows_user_path(scripts_dir, remove=True)
     else:
-        dst = os.path.join(bin_dir, "hephaestus")
-        if os.path.islink(dst):
-            os.unlink(dst)
+        for exe_name in ("hephaestus", "heph"):
+            dst = os.path.join(bin_dir, exe_name)
+            if os.path.islink(dst):
+                os.unlink(dst)
     _rmtree_force(home)
     print(f"Removed {home} and HEPHAESTUS links.")
 
