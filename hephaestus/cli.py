@@ -452,6 +452,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         simp_res, c2f_report = run_coarse_to_fine_simp(
             spec,
             polish_iters=args.polish_iters,
+            coarse_iters=args.coarse_iters,
             surrogate_model=args.surrogate_model,
             surrogate_provider="cuda" if args.gpu else "cpu",
             surrogate_threads=args.threads,
@@ -558,8 +559,10 @@ def _cmd_batch(args: argparse.Namespace) -> int:
         spec_paths=args.specs,
         workers=args.workers,
         threads_per_worker=args.threads_per_worker,
+        max_total_threads=args.max_total_threads,
         coarse_to_fine=args.coarse_to_fine,
         polish_iters=args.polish_iters,
+        coarse_iters=args.coarse_iters,
         surrogate_model=args.surrogate_model,
         gpu_workers=args.gpu_workers,
         skip_gate=not args.with_gate,
@@ -654,6 +657,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--skip-verify", action="store_true", help="skip post-opt solid-only CalculiX check")
     p_run.add_argument("--coarse-to-fine", action="store_true", help="run fast 2x coarse solve -> upsample -> fine polish")
     p_run.add_argument("--polish-iters", type=int, default=15, help="fine-grid polish iterations for --coarse-to-fine (default: 15)")
+    p_run.add_argument("--coarse-iters", type=int, default=None, help="coarse-stage max iters per stage for --coarse-to-fine (default: spec setting)")
     p_run.add_argument("--surrogate-model", default=None, help="path to .onnx surrogate model (or 'auto') for --coarse-to-fine")
     p_run.add_argument("--gpu", action="store_true", help="require GPU execution (CUDA) for ONNX surrogate; fails loud if unavailable")
     p_run.add_argument("--threads", type=int, default=None, help="CPU threads for solver and surrogate (sets OMP_NUM_THREADS)")
@@ -663,9 +667,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_bat = sub.add_parser("batch", help="run multiple specs concurrently across partitioned CPU threads")
     p_bat.add_argument("specs", nargs="+", help="list of TOML spec paths")
     p_bat.add_argument("--workers", type=int, default=2, help="number of concurrent worker processes (default: 2)")
-    p_bat.add_argument("--threads-per-worker", type=int, default=None, help="OMP threads per worker (default: cpus // workers)")
+    p_bat.add_argument("--threads-per-worker", type=int, default=None, help="fixed OMP threads per worker (default: weighted longest-first split up to --max-total-threads)")
+    p_bat.add_argument("--max-total-threads", type=int, default=14, help="total CPU thread cap across batch workers when --threads-per-worker is omitted (default: 14)")
     p_bat.add_argument("--coarse-to-fine", action="store_true", help="run coarse-to-fine on each part")
     p_bat.add_argument("--polish-iters", type=int, default=15, help="fine polish iters when --coarse-to-fine is set")
+    p_bat.add_argument("--coarse-iters", type=int, default=None, help="coarse-stage max iters per stage when --coarse-to-fine is set (default: spec setting)")
     p_bat.add_argument("--surrogate-model", default=None, help="path to .onnx surrogate model for each part")
     p_bat.add_argument("--gpu-workers", type=int, default=0, help="assign --gpu to first K parts and CPU to the rest (fails loud if CUDA unavailable)")
     p_bat.add_argument("--with-gate", action="store_true", help="run CalculiX pre-gate on every part")

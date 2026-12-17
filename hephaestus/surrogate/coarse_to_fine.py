@@ -67,6 +67,7 @@ def build_coarse_spec(fine_spec: Spec, factor: int = 2) -> Spec:
 def run_coarse_to_fine_simp(
     spec: Spec,
     polish_iters: int = 15,
+    coarse_iters: int | None = None,
     coarse_max_beta: float = 8.0,
     polish_beta: float = 16.0,
     upsampler: Callable[[SimpResult, VoxelGrid, Spec, VoxelGrid], np.ndarray] | None = None,
@@ -80,6 +81,8 @@ def run_coarse_to_fine_simp(
     """Run coarse 2*h SIMP -> upsample (trilinear, ONNX surrogate, or callable) -> fine warm-started polish."""
     if polish_iters < 1:
         raise ValueError(f"polish_iters must be >= 1, got {polish_iters}")
+    if coarse_iters is not None and coarse_iters < 1:
+        raise ValueError(f"coarse_iters must be >= 1, got {coarse_iters}")
 
     if upsampler is None and surrogate_model is not None:
         resolved = resolve_model_path(surrogate_model)
@@ -111,6 +114,7 @@ def run_coarse_to_fine_simp(
         coarse_res = run_simp(
             coarse_spec,
             stages_override=coarse_stages,
+            max_iters_override=coarse_iters,
             save_rho=False,
             max_greyness_pct=100.0,
         )

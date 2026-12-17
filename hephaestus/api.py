@@ -532,6 +532,7 @@ def run_batch(
     max_total_threads: int = 14,
     coarse_to_fine: bool = False,
     polish_iters: int = 15,
+    coarse_iters: int | None = None,
     surrogate_model: str | Path | None = None,
     gpu_workers: int = 0,
     skip_gate: bool = True,
@@ -544,6 +545,8 @@ def run_batch(
         raise ValueError(f"workers must be >= 1, got {workers}")
     if max_total_threads < 1:
         raise ValueError(f"max_total_threads must be >= 1, got {max_total_threads}")
+    if coarse_iters is not None and coarse_iters < 1:
+        raise ValueError(f"coarse_iters must be >= 1, got {coarse_iters}")
     if gpu_workers < 0:
         raise ValueError(f"gpu_workers must be >= 0, got {gpu_workers}")
     if gpu_workers > 0:
@@ -580,6 +583,8 @@ def run_batch(
             cmd.append("--skip-verify")
         if coarse_to_fine:
             cmd.extend(["--coarse-to-fine", "--polish-iters", str(polish_iters)])
+            if coarse_iters is not None:
+                cmd.extend(["--coarse-iters", str(coarse_iters)])
         if surrogate_model is not None:
             cmd.extend(["--surrogate-model", str(surrogate_model)])
         if use_gpu:

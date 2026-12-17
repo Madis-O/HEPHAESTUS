@@ -182,6 +182,23 @@ class V17SpeedAndBatchTests(unittest.TestCase):
             self.assertGreaterEqual(t_large, t_small)
             self.assertLessEqual(t_small + t_large, 6)
 
+    def test_cli_max_total_threads_and_coarse_iters_flags(self) -> None:
+        from hephaestus.cli import build_parser
+
+        parser = build_parser()
+        args_def = parser.parse_args(["batch", "a.toml", "b.toml"])
+        self.assertEqual(args_def.max_total_threads, 14)
+        self.assertIsNone(args_def.coarse_iters)
+
+        args_bat = parser.parse_args(
+            ["batch", "a.toml", "b.toml", "--max-total-threads", "6", "--coarse-to-fine", "--coarse-iters", "12"]
+        )
+        self.assertEqual(args_bat.max_total_threads, 6)
+        self.assertEqual(args_bat.coarse_iters, 12)
+
+        args_run = parser.parse_args(["run", "a.toml", "--coarse-to-fine", "--coarse-iters", "12"])
+        self.assertEqual(args_run.coarse_iters, 12)
+
 
 if __name__ == "__main__":
     unittest.main()
