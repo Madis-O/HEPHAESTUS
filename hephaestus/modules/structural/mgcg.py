@@ -242,6 +242,7 @@ def _compile_and_load_lib() -> ctypes.CDLL | None:
     ]
     lib.c3d8_pcg_axpy_norm2.restype = ctypes.c_double
     lib.c3d8_pcg_xpby.argtypes = [ctypes.c_int, ctypes.c_double, _C_DBL_PTR, _C_DBL_PTR]
+    lib.c3d8_ke_wh8_apply.argtypes = [_C_DBL_PTR, ctypes.c_double, _C_DBL_PTR, _C_DBL_PTR]
 
     _LIB_CACHE = lib
     return lib

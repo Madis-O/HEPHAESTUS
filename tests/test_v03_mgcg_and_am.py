@@ -91,6 +91,30 @@ class V03MgcgAndAmTests(unittest.TestCase):
         bad, _ = audit_overhang_45deg(xi, grid, "+y")
         self.assertEqual(bad, 0)
 
+    def test_wh8_block_diagonal_matches_full_ke_unit_1e14(self) -> None:
+        import ctypes
+        from hephaestus.modules.structural.element import stiffness_matrix_unit
+        from hephaestus.modules.structural.mgcg import _compile_and_load_lib
+
+        lib = _compile_and_load_lib()
+        self.assertIsNotNone(lib)
+        rng = np.random.default_rng(7)
+        for dims in ((2.0, 2.0, 2.0), (2.0, 3.5, 5.0)):
+            ke = np.ascontiguousarray(stiffness_matrix_unit(*dims, nu=0.33), dtype=np.float64)
+            Ee = 68900.0
+            for _ in range(4):
+                ue = np.ascontiguousarray(rng.normal(size=24), dtype=np.float64)
+                ye_wh = np.empty(24, dtype=np.float64)
+                lib.c3d8_ke_wh8_apply(
+                    ke.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    Ee,
+                    ue.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    ye_wh.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                )
+                ye_ref = Ee * (ke @ ue)
+                rel = float(np.linalg.norm(ye_wh - ye_ref) / np.linalg.norm(ye_ref))
+                self.assertLessEqual(rel, 1e-14, msg=f"WH8 mismatch on dims={dims}: rel={rel:.3e}")
+
 
 if __name__ == "__main__":
     unittest.main()
