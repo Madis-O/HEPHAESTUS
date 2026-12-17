@@ -411,16 +411,19 @@ def _cmd_validate(args: argparse.Namespace) -> int:
 
 
 def _print_c2f_card(c2f: CoarseToFineReport, spec_name: str) -> None:
+    path_str = c2f.surrogate_path or c2f.mode
+    is_fallback = "fallback" in path_str.lower()
+    tag = "WARN" if is_fallback else "INFO"
     print_card(
-        tag="INFO",
+        tag=tag,
         title=f"coarse-to-fine ({spec_name})",
         tldr=(
             f"{c2f.coarse_grid} ({c2f.coarse_voxel_mm:g}mm, {c2f.coarse_iters} iters) -> "
-            f"{c2f.mode} -> {c2f.fine_grid} ({c2f.fine_voxel_mm:g}mm, {c2f.polish_iters} polish) in {c2f.total_time_s:.2f}s"
+            f"{c2f.mode} (path={path_str}) -> {c2f.fine_grid} ({c2f.fine_voxel_mm:g}mm, {c2f.polish_iters} polish) in {c2f.total_time_s:.2f}s"
         ),
         fields=[
             ("coarse", f"{c2f.coarse_grid} @ {c2f.coarse_voxel_mm:g}mm, {c2f.coarse_iters} iters, M_nd={c2f.coarse_greyness_mnd_pct:.2f}% ({c2f.coarse_time_s:.2f}s)"),
-            ("upsample", f"{c2f.mode} ({c2f.upsample_time_s:.3f}s)"),
+            ("upsample", f"{c2f.mode} [path={path_str}] ({c2f.upsample_time_s:.3f}s)"),
             ("polish", f"{c2f.fine_grid} @ {c2f.fine_voxel_mm:g}mm, {c2f.polish_iters} iters ({c2f.polish_time_s:.2f}s)"),
         ],
     )
@@ -529,6 +532,7 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
         workers=args.workers,
         skip_gate=not args.with_gate,
         skip_verify=not args.with_verify,
+        resume=args.resume,
     )
     if args.json:
         emit_json(res)
@@ -567,20 +571,23 @@ def _cmd_batch(args: argparse.Namespace) -> int:
         gpu_workers=args.gpu_workers,
         skip_gate=not args.with_gate,
         skip_verify=not args.with_verify,
+        resume=args.resume,
     )
     if args.json:
         emit_json(res)
         return 0
 
-    fields = [
-        (
-            Path(r["spec_path"]).stem,
-            f"{r['provider']}@{r['threads']}t  {r['wall_time_s']:.1f}s  "
-            f"c={r['result']['simp']['final_compliance']:.2f}  SF={r['result']['simp']['safety_factor']:.2f}x  "
-            f"{r['result']['stl']['stl_path']}",
+    fields = []
+    for r in res["runs"]:
+        mode_tag = "cached(resumed)" if r.get("resumed") else f"{r['provider']}@{r['threads']}t"
+        fields.append(
+            (
+                Path(r["spec_path"]).stem,
+                f"{mode_tag}  {r['wall_time_s']:.1f}s  "
+                f"c={r['result']['simp']['final_compliance']:.2f}  SF={r['result']['simp']['safety_factor']:.2f}x  "
+                f"{r['result']['stl']['stl_path']}",
+            )
         )
-        for r in res["runs"]
-    ]
     print_card(
         tag="DONE",
         title=f"parallel batch ({res['n_specs']} parts)",
@@ -676,6 +683,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bat.add_argument("--gpu-workers", type=int, default=0, help="assign --gpu to first K parts and CPU to the rest (fails loud if CUDA unavailable)")
     p_bat.add_argument("--with-gate", action="store_true", help="run CalculiX pre-gate on every part")
     p_bat.add_argument("--with-verify", action="store_true", help="run CalculiX solid verify on every part")
+    p_bat.add_argument("--resume", action="store_true", help="skip parts whose watertight STL and cached run JSON already exist")
     p_bat.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     p_bat.set_defaults(func=_cmd_batch)
 
@@ -687,6 +695,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_swp.add_argument("--workers", type=int, help="parallel worker processes")
     p_swp.add_argument("--with-gate", action="store_true", help="also run pre-gate on every variant")
     p_swp.add_argument("--with-verify", action="store_true", help="also run solid ccx verify on every variant")
+    p_swp.add_argument("--resume", action="store_true", help="reuse completed watertight variants from existing sweep_summary.json")
     p_swp.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     p_swp.set_defaults(func=_cmd_sweep)
 

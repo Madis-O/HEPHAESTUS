@@ -323,6 +323,17 @@ def inspect_spec(spec_path: str | Path) -> dict[str, Any]:
         else:
             passive_solid, passive_void, _, _, _ = _build_passive_masks(grid, spec)
             n_loads = len(spec.loads)
+        if spec.optimize.objective in ("min_compliance", "min_stress"):
+            passive_vf = float(np.mean(passive_solid))
+            void_vf = float(np.mean(passive_void))
+            if passive_vf >= spec.optimize.volume_fraction:
+                raise SpecError(
+                    f"passive solid fraction ({passive_vf:.3f}) >= target volume_fraction ({spec.optimize.volume_fraction:.3f})"
+                )
+            if 1.0 - void_vf < spec.optimize.volume_fraction:
+                raise SpecError(
+                    f"available non-void fraction ({1.0 - void_vf:.3f}) < target volume_fraction ({spec.optimize.volume_fraction:.3f})"
+                )
         n_dofs = grid.n_dof
         n_free = n_dofs - len(fixed_dofs_for_spec(grid, spec))
         if n_free <= FEASolver.DIRECT_DOF_CUTOFF:
@@ -466,6 +477,7 @@ def run_sweep(
     workers: int | None = None,
     skip_gate: bool = True,
     skip_verify: bool = True,
+    resume: bool = False,
 ) -> dict[str, Any]:
     """run parallel multi-point (material x volume_fraction) Pareto trade study."""
     return run_pareto_sweep(
@@ -476,6 +488,7 @@ def run_sweep(
         workers=workers,
         skip_gate=skip_gate,
         skip_verify=skip_verify,
+        resume=resume,
     )
 
 
@@ -525,6 +538,10 @@ def _allocate_weighted_threads(weights: list[float], max_total_threads: int) -> 
     return alloc
 
 
+def _batch_cache_path(stl_path: Path) -> Path:
+    return stl_path.with_name(stl_path.name + ".heph.json")
+
+
 def run_batch(
     spec_paths: list[str | Path],
     workers: int = 2,
@@ -537,6 +554,7 @@ def run_batch(
     gpu_workers: int = 0,
     skip_gate: bool = True,
     skip_verify: bool = True,
+    resume: bool = False,
 ) -> dict[str, Any]:
     """Run multiple independent spec files in parallel OS processes, longest-job-first with weighted threads."""
     if not spec_paths:
@@ -559,19 +577,47 @@ def run_batch(
                 f"gpu_workers={gpu_workers} requested but CUDAExecutionProvider is unavailable in ONNX Runtime"
             )
 
-    n_workers = max(1, min(int(workers), len(spec_paths)))
     works = [_estimate_spec_work(sp) for sp in spec_paths]
     launch_indices = sorted(range(len(spec_paths)), key=lambda i: (-works[i], i))
 
-    if threads_per_worker is None:
-        if n_workers == len(spec_paths) and max_total_threads >= n_workers:
-            ordered_threads = _allocate_weighted_threads([works[i] for i in launch_indices], int(max_total_threads))
+    by_orig: dict[int, dict[str, Any]] = {}
+    pending_indices: list[int] = []
+    for idx in launch_indices:
+        sp = spec_paths[idx]
+        if resume:
+            sp_spec = load_spec(sp)
+            stl_p = Path(sp_spec.export.stl_path)
+            cache_p = _batch_cache_path(stl_p)
+            if stl_p.is_file() and cache_p.is_file():
+                try:
+                    if audit_stl_file(stl_p)["watertight"]:
+                        data = json.loads(cache_p.read_text(encoding="utf-8"))
+                        by_orig[idx] = {
+                            "spec_path": str(sp),
+                            "provider": "cached",
+                            "threads": 0,
+                            "est_work": round(works[idx], 1),
+                            "wall_time_s": 0.0,
+                            "resumed": True,
+                            "result": data,
+                        }
+                        continue
+                except Exception:
+                    pass
+        pending_indices.append(idx)
+
+    n_workers = max(1, min(int(workers), len(pending_indices))) if pending_indices else 0
+    if not pending_indices:
+        ordered_threads: list[int] = []
+    elif threads_per_worker is None:
+        if n_workers == len(pending_indices) and max_total_threads >= n_workers:
+            ordered_threads = _allocate_weighted_threads([works[i] for i in pending_indices], int(max_total_threads))
         else:
             tpw_slot = max(1, int(max_total_threads) // n_workers)
-            ordered_threads = [tpw_slot] * len(launch_indices)
+            ordered_threads = [tpw_slot] * len(pending_indices)
     else:
         tpw_fixed = max(1, int(threads_per_worker))
-        ordered_threads = [tpw_fixed] * len(launch_indices)
+        ordered_threads = [tpw_fixed] * len(pending_indices)
 
     def _run_one(item: tuple[int, int, str | Path, int]) -> tuple[int, dict[str, Any]]:
         launch_pos, orig_idx, sp, worker_threads = item
@@ -602,30 +648,41 @@ def run_batch(
             tail = (proc.stdout + "\n" + proc.stderr)[-1200:]
             raise RuntimeError(f"batch worker failed on {sp} (rc={proc.returncode}):\n{tail}")
         data = json.loads(proc.stdout)
+        stl_str = str(data.get("stl", {}).get("stl_path", "")).strip()
+        if stl_str:
+            cache_p = _batch_cache_path(Path(stl_str))
+            cache_p.parent.mkdir(parents=True, exist_ok=True)
+            cache_p.write_text(json.dumps(data, indent=2), encoding="utf-8")
         return orig_idx, {
             "spec_path": str(sp),
             "provider": "cuda" if use_gpu else "cpu",
             "threads": worker_threads,
             "est_work": round(works[orig_idx], 1),
             "wall_time_s": round(dt, 3),
+            "resumed": False,
             "result": data,
         }
 
-    scheduled = [
-        (launch_pos, orig_idx, spec_paths[orig_idx], ordered_threads[launch_pos])
-        for launch_pos, orig_idx in enumerate(launch_indices)
-    ]
-
     t_all = time.perf_counter()
-    with ThreadPoolExecutor(max_workers=n_workers) as pool:
-        indexed_results = list(pool.map(_run_one, scheduled))
+    if pending_indices:
+        scheduled = [
+            (launch_pos, orig_idx, spec_paths[orig_idx], ordered_threads[launch_pos])
+            for launch_pos, orig_idx in enumerate(pending_indices)
+        ]
+        with ThreadPoolExecutor(max_workers=n_workers) as pool:
+            for orig_idx, item_res in pool.map(_run_one, scheduled):
+                by_orig[orig_idx] = item_res
     total_wall = time.perf_counter() - t_all
 
-    by_orig = dict(indexed_results)
     results = [by_orig[i] for i in range(len(spec_paths))]
     sum_worker = sum(r["wall_time_s"] for r in results)
     unique_t = set(ordered_threads)
-    tpw_summary: int | str = ordered_threads[0] if len(unique_t) == 1 else "/".join(str(t) for t in ordered_threads)
+    if not ordered_threads:
+        tpw_summary: int | str = 0
+    elif len(unique_t) == 1:
+        tpw_summary = ordered_threads[0]
+    else:
+        tpw_summary = "/".join(str(t) for t in ordered_threads)
     return {
         "n_specs": len(spec_paths),
         "workers": n_workers,
@@ -633,6 +690,7 @@ def run_batch(
         "max_total_threads": int(max_total_threads),
         "launch_order": [str(spec_paths[i]) for i in launch_indices],
         "gpu_workers": gpu_workers,
+        "resumed_count": sum(1 for r in results if r.get("resumed")),
         "total_wall_s": round(total_wall, 3),
         "sum_worker_s": round(sum_worker, 3),
         "speedup": round(sum_worker / max(total_wall, 1e-6), 2),

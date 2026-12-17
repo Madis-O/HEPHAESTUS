@@ -3,8 +3,9 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import asdict
+import json
 from pathlib import Path
 import time
 import tomllib
@@ -128,6 +129,7 @@ def run_pareto_sweep(
     workers: int | None = None,
     skip_gate: bool = True,
     skip_verify: bool = True,
+    resume: bool = False,
 ) -> dict[str, Any]:
     """run parallel (material x volume_fraction) sweep and return Pareto frontier trade study."""
     from hephaestus.api import MATERIALS
@@ -156,6 +158,18 @@ def run_pareto_sweep(
 
     out_root = Path(out_dir) if out_dir is not None else Path("out") / f"sweep_{base_spec.source_path.stem}"
     out_root.mkdir(parents=True, exist_ok=True)
+    summary_path = out_root / "sweep_summary.json"
+
+    cached_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    if resume and summary_path.is_file():
+        try:
+            prev = json.loads(summary_path.read_text(encoding="utf-8"))
+            for item in prev.get("variants", []):
+                stl_p = Path(str(item.get("stl_path", "")))
+                if item.get("watertight") is True and stl_p.is_file():
+                    cached_by_key[(str(item["material"]), stl_p.name)] = dict(item)
+        except Exception:
+            cached_by_key.clear()
 
     tasks: list[dict[str, Any]] = []
     for mat_name in mats:
@@ -196,19 +210,62 @@ def run_pareto_sweep(
                 {
                     "variant_toml": str(v_toml),
                     "material": mat_name,
+                    "stl_name": v_stl.name,
                     "density_g_cm3": density,
                     "skip_gate": skip_gate,
                     "skip_verify": skip_verify,
                 }
             )
 
-    n_workers = 1 if len(tasks) <= 1 else (max(1, int(workers)) if workers is not None else min(len(tasks), 4))
-    if n_workers == 1:
-        rows = [_run_variant_worker(t) for t in tasks]
-    else:
-        with ProcessPoolExecutor(max_workers=n_workers) as pool:
-            rows = list(pool.map(_run_variant_worker, tasks))
+    rows_dict: dict[int, dict[str, Any]] = {}
+    pending: list[tuple[int, dict[str, Any]]] = []
+    resumed_count = 0
+    for idx, t in enumerate(tasks):
+        cached = cached_by_key.get((t["material"], t["stl_name"])) if resume else None
+        if cached is not None:
+            cached_row = dict(cached)
+            cached_row["resumed"] = True
+            rows_dict[idx] = cached_row
+            resumed_count += 1
+        else:
+            pending.append((idx, t))
 
+    def _write_checkpoint() -> None:
+        ordered = [rows_dict[i] for i in sorted(rows_dict)]
+        summary_path.write_text(
+            json.dumps(
+                {
+                    "spec": base_spec.name,
+                    "physics": base_spec.physics,
+                    "n_variants": len(ordered),
+                    "resumed_count": resumed_count,
+                    "wall_time_s": round(time.perf_counter() - t0, 2),
+                    "variants": ordered,
+                    "summary_path": str(summary_path),
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+
+    n_workers = 1 if len(pending) <= 1 else (max(1, int(workers)) if workers is not None else min(len(pending), 4))
+    if n_workers == 1:
+        for idx, t in pending:
+            row = _run_variant_worker(t)
+            row["resumed"] = False
+            rows_dict[idx] = row
+            _write_checkpoint()
+    elif pending:
+        with ProcessPoolExecutor(max_workers=n_workers) as pool:
+            fut_to_idx = {pool.submit(_run_variant_worker, t): idx for idx, t in pending}
+            for fut in as_completed(fut_to_idx):
+                idx = fut_to_idx[fut]
+                row = fut.result()
+                row["resumed"] = False
+                rows_dict[idx] = row
+                _write_checkpoint()
+
+    rows = [rows_dict[i] for i in range(len(tasks))]
     pareto_flags = mark_pareto_frontier(rows, "mass_g", "metric_value")
     for row, is_p in zip(rows, pareto_flags):
         row["pareto"] = is_p
@@ -218,12 +275,11 @@ def run_pareto_sweep(
         "physics": base_spec.physics,
         "n_variants": len(rows),
         "n_pareto": int(sum(1 for f in pareto_flags if f)),
-        "workers": n_workers,
+        "resumed_count": resumed_count,
+        "workers": n_workers if pending else 0,
         "wall_time_s": round(time.perf_counter() - t0, 2),
         "variants": rows,
-        "summary_path": str(out_root / "sweep_summary.json"),
+        "summary_path": str(summary_path),
     }
-    import json
-
-    (out_root / "sweep_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
     return summary
