@@ -61,6 +61,7 @@ class SimpResult:
     reinforce_voxels_swapped: int = 0
     pre_reinforce_vm_mpa: float | None = None
     elem_ce: np.ndarray | None = None
+    iter_compliances: tuple[float, ...] = ()
 
 
 def _symmetrize(arr_flat: np.ndarray, grid: VoxelGrid, axes: tuple[str, ...]) -> np.ndarray:
@@ -396,6 +397,7 @@ def run_simp(
     precond_cache = PreconditionerCache()
     u_prev_list: list[np.ndarray] | None = None
     total_iters = 0
+    iter_c_history: list[float] = []
     dv_drho_phys = np.full(grid.n_elem, 1.0 / grid.n_elem, dtype=np.float64)
     dv_drho_phys[passive_void] = 0.0
 
@@ -465,6 +467,7 @@ def run_simp(
             u_prev_list = [r.u for r in results]
 
             c = float(sum(w * r.compliance for w, r in zip(load_weights, results)))
+            iter_c_history.append(c)
             weighted_ce = np.zeros(grid.n_elem, dtype=np.float64)
             for w, r in zip(load_weights, results):
                 weighted_ce += w * r.elem_ce
@@ -750,4 +753,5 @@ def run_simp(
         reinforce_voxels_swapped=rf_swapped,
         pre_reinforce_vm_mpa=pre_rf_vm,
         elem_ce=final_weighted_ce,
+        iter_compliances=tuple(iter_c_history),
     )
