@@ -322,6 +322,7 @@ class MGCGSolver:
             dofs = l1.grid.elem_dofs
             self._l1_rows = np.repeat(dofs, 24, axis=1).ravel()
             self._l1_cols = np.tile(dofs, (1, 24)).ravel()
+            self._l1_map = galerkin.build_level1_map(self._l1_rows, self._l1_cols, l1.grid.n_dof)
             for lvl in self.levels[1:]:
                 if lvl.stride_to_next is not None:
                     g = lvl.grid
@@ -354,6 +355,7 @@ class MGCGSolver:
         K = galerkin.level1_matrix(
             e0, (g0.nx, g0.ny, g0.nz), l0.stride_to_next, self._blocks,
             self._l1_rows, self._l1_cols, self.levels[1].grid.n_dof,
+            level1_map=self._l1_map,
         )
         for lvl in self.levels[1:]:
             K_bc_csr = galerkin.with_bcs(K, lvl.free_mask)

@@ -29,7 +29,32 @@ def child_blocks(ke_unit: np.ndarray, stride: tuple[int, int, int]) -> np.ndarra
     return np.asarray(out)
 
 
-def level1_matrix(e_fine, fine_dims, stride, blocks, coarse_rows, coarse_cols, n_coarse_dof):
+def build_level1_map(
+    coarse_rows: np.ndarray, coarse_cols: np.ndarray, n_coarse_dof: int
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
+    """Precompute sorted CSR structure and COO->CSR slot map for repeated level1_matrix calls."""
+    n_dof = int(n_coarse_dof)
+    keys = coarse_rows.astype(np.int64) * n_dof + coarse_cols.astype(np.int64)
+    uniq_keys, map_idx = np.unique(keys, return_inverse=True)
+    u_rows = (uniq_keys // n_dof).astype(np.int32)
+    u_cols = (uniq_keys % n_dof).astype(np.int32)
+    indptr = np.empty(n_dof + 1, dtype=np.int32)
+    indptr[0] = 0
+    counts = np.bincount(u_rows, minlength=n_dof).astype(np.int32, copy=False)
+    np.cumsum(counts, out=indptr[1:])
+    return indptr, u_cols, np.ascontiguousarray(map_idx, dtype=np.int32), int(uniq_keys.size)
+
+
+def level1_matrix(
+    e_fine,
+    fine_dims,
+    stride,
+    blocks,
+    coarse_rows,
+    coarse_cols,
+    n_coarse_dof,
+    level1_map: tuple[np.ndarray, np.ndarray, np.ndarray, int] | None = None,
+):
     """exact P^T K0 P straight from fine E, never assembles the fine K (that's what eats the RAM)."""
     nx, ny, nz = fine_dims
     sx, sy, sz = stride
@@ -37,6 +62,10 @@ def level1_matrix(e_fine, fine_dims, stride, blocks, coarse_rows, coarse_cols, n
     n_ce = (nx // sx) * (ny // sy) * (nz // sz)
     e_child = np.transpose(e_blk, (1, 3, 5, 0, 2, 4)).reshape((n_ce, sx * sy * sz), order="F")
     vals = (e_child @ blocks).ravel()
+    if level1_map is not None:
+        indptr, indices, map_idx, nnz = level1_map
+        data = np.bincount(map_idx, weights=vals, minlength=nnz)
+        return sparse.csr_matrix((data, indices, indptr), shape=(n_coarse_dof, n_coarse_dof), copy=False)
     K = sparse.coo_matrix((vals, (coarse_rows, coarse_cols)), shape=(n_coarse_dof, n_coarse_dof)).tocsr()
     K.sum_duplicates()
     return K
