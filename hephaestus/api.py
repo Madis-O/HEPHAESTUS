@@ -27,6 +27,7 @@ from hephaestus.modules.structural.mgcg import mgcg_status
 from hephaestus.modules.structural.simp import OptimizationError, _build_passive_masks, run_simp
 from hephaestus.modules.structural.verify import verify_optimized_with_calculix
 from hephaestus.surrogate.coarse_to_fine import run_coarse_to_fine_simp
+from hephaestus.surrogate.infer import DEFAULT_MODEL_FILENAMES, SurrogateError, resolve_model_path
 from hephaestus.modules.thermal.fea import ThermalFEASolver
 from hephaestus.modules.thermal.gate import run_thermal_validation_gate
 from hephaestus.modules.thermal.simp import _build_thermal_masks, run_thermal_simp
@@ -66,6 +67,19 @@ def doctor() -> dict[str, Any]:
     except Exception:
         ccx_path = None
 
+    ort_available = False
+    try:
+        import onnxruntime  # noqa: F401
+        ort_available = True
+    except ImportError:
+        ort_available = False
+
+    default_model: str | None = None
+    try:
+        default_model = str(resolve_model_path("auto"))
+    except SurrogateError:
+        default_model = None
+
     return {
         "version": __version__,
         "os": platform.system(),
@@ -83,6 +97,11 @@ def doctor() -> dict[str, Any]:
             "available": has_ccx(),
             "path": ccx_path,
             "version": ccx_version(),
+        },
+        "surrogate": {
+            "onnxruntime_available": ort_available,
+            "default_model": default_model,
+            "searched_paths": [str(p) for p in DEFAULT_MODEL_FILENAMES],
         },
     }
 
@@ -364,6 +383,7 @@ def run_spec(
     skip_verify: bool = False,
     coarse_to_fine: bool = False,
     polish_iters: int = 15,
+    surrogate_model: str | Path | None = None,
 ) -> dict[str, Any]:
     """run full pipeline (optional gate -> SIMP -> optional solid ccx verify -> watertight STL)."""
     spec = load_spec(spec_path)
@@ -371,11 +391,15 @@ def run_spec(
     grid = VoxelGrid(ds.nx, ds.ny, ds.nz, ds.voxel_mm)
     c2f_report = None
 
-    if coarse_to_fine:
+    if coarse_to_fine or surrogate_model is not None:
         if spec.physics != "structural":
             raise OptimizationError("coarse_to_fine is currently supported for structural specs only")
         gate_report = None if skip_gate else run_validation_gate(spec)
-        simp_res, c2f_report = run_coarse_to_fine_simp(spec, polish_iters=polish_iters)
+        simp_res, c2f_report = run_coarse_to_fine_simp(
+            spec,
+            polish_iters=polish_iters,
+            surrogate_model=surrogate_model,
+        )
         ver_report = None if skip_verify else verify_optimized_with_calculix(spec, grid, simp_res)
     elif spec.physics == "thermal":
         gate_report = None if skip_gate else run_thermal_validation_gate(spec)

@@ -19,6 +19,7 @@ from hephaestus.modules.structural.fea import SolverError
 from hephaestus.modules.structural.gate import ValidationGateError
 from hephaestus.modules.structural.simp import OptimizationError
 from hephaestus.modules.structural.verify import PostVerifyError
+from hephaestus.surrogate.infer import SurrogateError
 from hephaestus.modules.thermal.fea import ThermalSolverError
 from hephaestus.modules.thermal.gate import ThermalValidationGateError
 from hephaestus.modules.thermal.simp import ThermalOptimizationError
@@ -100,8 +101,9 @@ TOOLS: list[dict[str, Any]] = [
                 "spec_path": {"type": "string", "description": "Path to .toml spec file"},
                 "skip_gate": {"type": "boolean", "description": "Skip pre-opt solid-block CalculiX gate (default: false; set true for cutout/12k specs)"},
                 "skip_verify": {"type": "boolean", "description": "Skip post-opt solid-only CalculiX verify (default: false)"},
-                "coarse_to_fine": {"type": "boolean", "description": "Run fast 2x coarse solve -> trilinear upsample -> fine polish (default: false)"},
+                "coarse_to_fine": {"type": "boolean", "description": "Run fast 2x coarse solve -> upsample -> fine polish (default: false)"},
                 "polish_iters": {"type": "integer", "description": "Fine-grid polish iterations when coarse_to_fine is true (default: 15)"},
+                "surrogate_model": {"type": "string", "description": "Optional path to .onnx surrogate model (or 'auto') for coarse_to_fine"},
             },
             "required": ["spec_path"],
         },
@@ -178,6 +180,11 @@ def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             skip_verify = bool(args.get("skip_verify", False))
             coarse_to_fine = bool(args.get("coarse_to_fine", False))
             polish_iters = int(args.get("polish_iters", 15))
+            surrogate_model = args.get("surrogate_model")
+            if surrogate_model is not None:
+                surrogate_model = str(surrogate_model)
+                if surrogate_model.strip().lower() not in ("", "auto"):
+                    surrogate_model = str(_check_safe_path(surrogate_model, "surrogate_model"))
             return _tool_result(
                 api.run_spec(
                     spec_path,
@@ -185,6 +192,7 @@ def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                     skip_verify=skip_verify,
                     coarse_to_fine=coarse_to_fine,
                     polish_iters=polish_iters,
+                    surrogate_model=surrogate_model,
                 )
             )
         if name == "audit_stl":
@@ -220,6 +228,7 @@ def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         TMValidationGateError,
         TMOptimizationError,
         TMVerifyError,
+        SurrogateError,
         MeshAuditError,
         ValueError,
         OSError,

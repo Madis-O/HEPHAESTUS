@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import dataclasses
 from dataclasses import dataclass
+from pathlib import Path
 import time
 from typing import Callable
 
@@ -14,6 +15,7 @@ from hephaestus.core.grid import VoxelGrid
 from hephaestus.core.spec import Spec
 from hephaestus.modules.structural.simp import OptimizationError, SimpResult, run_simp
 from hephaestus.surrogate.grid_ops import upsample_field_trilinear
+from hephaestus.surrogate.infer import make_onnx_upsampler, resolve_model_path
 
 
 @dataclass(frozen=True)
@@ -69,10 +71,18 @@ def run_coarse_to_fine_simp(
     upsampler: Callable[[SimpResult, VoxelGrid, Spec, VoxelGrid], np.ndarray] | None = None,
     mode_name: str = "trilinear",
     save_rho: bool = True,
+    surrogate_model: str | Path | None = None,
+    precomputed_coarse: tuple[SimpResult, float] | None = None,
 ) -> tuple[SimpResult, CoarseToFineReport]:
-    """Run coarse 2*h SIMP -> upsample (trilinear or custom surrogate) -> fine-grid warm-started polish."""
+    """Run coarse 2*h SIMP -> upsample (trilinear, ONNX surrogate, or callable) -> fine warm-started polish."""
     if polish_iters < 1:
         raise ValueError(f"polish_iters must be >= 1, got {polish_iters}")
+
+    if upsampler is None and surrogate_model is not None:
+        resolved = resolve_model_path(surrogate_model)
+        upsampler = make_onnx_upsampler(resolved)
+        if mode_name == "trilinear":
+            mode_name = f"onnx:{resolved.stem}"
 
     t_start = time.perf_counter()
     coarse_spec = build_coarse_spec(spec, factor=2)
@@ -89,14 +99,17 @@ def run_coarse_to_fine_simp(
         if float(b) <= coarse_max_beta:
             coarse_stages.append((p_final, float(b)))
 
-    t_c = time.perf_counter()
-    coarse_res = run_simp(
-        coarse_spec,
-        stages_override=coarse_stages,
-        save_rho=False,
-        max_greyness_pct=100.0,
-    )
-    coarse_time_s = time.perf_counter() - t_c
+    if precomputed_coarse is not None:
+        coarse_res, coarse_time_s = precomputed_coarse
+    else:
+        t_c = time.perf_counter()
+        coarse_res = run_simp(
+            coarse_spec,
+            stages_override=coarse_stages,
+            save_rho=False,
+            max_greyness_pct=100.0,
+        )
+        coarse_time_s = time.perf_counter() - t_c
 
     t_u = time.perf_counter()
     if upsampler is None:
@@ -118,7 +131,7 @@ def run_coarse_to_fine_simp(
         save_rho=save_rho,
     )
     polish_time_s = time.perf_counter() - t_p
-    total_time_s = time.perf_counter() - t_start
+    total_time_s = coarse_time_s + upsample_time_s + polish_time_s
     fine_res = dataclasses.replace(fine_res, runtime_s=total_time_s)
 
     report = CoarseToFineReport(

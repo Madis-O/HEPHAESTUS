@@ -1,0 +1,133 @@
+# mac-body — MAC's 600 mm quadruped main chassis (half-model y >= 0, mirrored to 600x200x130 mm)
+# Exact geometry from Madis-O/M.C.F.D. gen/topopt_body.py: hip mounts at x=50, 550 mm; battery bay + 10 mm tray floor.
+
+[meta]
+name = "mac-body"
+
+[design_space]
+length_mm = 600.0
+height_mm = 100.0
+width_mm = 130.0
+voxel_mm = 2.5
+
+[material]
+name = "Al6061-T6"
+E_mpa = 68900.0
+nu = 0.33
+yield_mpa = 276.0
+
+# Spine along battery tray floor centerline (y=0 symmetry wall + tray inertia anchor)
+[boundary]
+fixed_face = "y_min"
+box_min_mm = [160.0, 0.0, 15.0]
+box_max_mm = [440.0, 0.0, 25.0]
+
+# Four hip actuation load cases acting simultaneously in rear+front pairs + 60 Nm pitch couple
+[[loads]]
+name = "rear_hip_brake"
+group = "brake"
+region = "bore"
+center_mm = [50.0, 87.5, 65.0]
+axis = "y"
+radius_mm = 20.0
+spans_mm = [[75.0, 100.0]]
+force_n = [150.0, 0.0, 500.0]
+moment_nm = [0.0, 60.0, 0.0]
+
+[[loads]]
+name = "front_hip_brake"
+group = "brake"
+region = "bore"
+center_mm = [550.0, 87.5, 65.0]
+axis = "y"
+radius_mm = 20.0
+spans_mm = [[75.0, 100.0]]
+force_n = [150.0, 0.0, 500.0]
+moment_nm = [0.0, 60.0, 0.0]
+
+[[loads]]
+name = "rear_hip_lateral"
+group = "lateral"
+region = "bore"
+center_mm = [50.0, 87.5, 65.0]
+axis = "y"
+radius_mm = 20.0
+spans_mm = [[75.0, 100.0]]
+force_n = [0.0, -200.0, 500.0]
+moment_nm = [40.0, 60.0, 0.0]
+
+[[loads]]
+name = "front_hip_lateral"
+group = "lateral"
+region = "bore"
+center_mm = [550.0, 87.5, 65.0]
+axis = "y"
+radius_mm = 20.0
+spans_mm = [[75.0, 100.0]]
+force_n = [0.0, -200.0, 500.0]
+moment_nm = [40.0, 60.0, 0.0]
+
+[[keep_out]]
+name = "battery_bay"
+shape = "box"
+min_mm = [160.0, 0.0, 25.5]
+max_mm = [440.0, 55.0, 75.0]
+
+[[keep_out]]
+name = "rear_hip_bore"
+shape = "cylinder"
+center_mm = [50.0, 87.5, 65.0]
+axis = "y"
+radius_mm = 20.0
+length_mm = 26.0
+
+[[keep_out]]
+name = "front_hip_bore"
+shape = "cylinder"
+center_mm = [550.0, 87.5, 65.0]
+axis = "y"
+radius_mm = 20.0
+length_mm = 26.0
+
+[[keep_in]]
+name = "battery_tray"
+shape = "box"
+min_mm = [160.0, 0.0, 15.0]
+max_mm = [440.0, 55.0, 25.0]
+
+[[keep_in]]
+name = "rear_hip_mount"
+shape = "cylinder"
+center_mm = [50.0, 87.5, 65.0]
+axis = "y"
+radius_mm = 35.0
+inner_radius_mm = 20.1
+length_mm = 24.0
+
+[[keep_in]]
+name = "front_hip_mount"
+shape = "cylinder"
+center_mm = [550.0, 87.5, 65.0]
+axis = "y"
+radius_mm = 35.0
+inner_radius_mm = 20.1
+length_mm = 24.0
+
+[optimize]
+optimizer = "mma"
+objective = "min_compliance"
+volume_fraction = 0.11
+min_thickness_mm = 15.6
+penalty_schedule = [3.0]
+beta_schedule = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0]
+max_iters_per_stage = 35
+normalize_loads = true
+move_limit = 0.2
+tol = 0.01
+symmetry = ["x"]
+
+[export]
+stl_path = "out/mac_body.stl"
+max_volume_drift_pct = 2.0
+upsample = 1
+smooth_iters = 16

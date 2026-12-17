@@ -19,6 +19,7 @@ from hephaestus.modules.structural.fea import SolverError
 from hephaestus.modules.structural.gate import GateReport, ValidationGateError, run_validation_gate
 from hephaestus.modules.structural.simp import OptimizationError, SimpResult, run_simp
 from hephaestus.surrogate.coarse_to_fine import CoarseToFineReport, run_coarse_to_fine_simp
+from hephaestus.surrogate.infer import SurrogateError
 from hephaestus.modules.structural.verify import (
     PostVerifyError,
     PostVerifyReport,
@@ -430,11 +431,15 @@ def _cmd_run(args: argparse.Namespace) -> int:
     grid = VoxelGrid(ds.nx, ds.ny, ds.nz, ds.voxel_mm)
     c2f_report: CoarseToFineReport | None = None
 
-    if args.coarse_to_fine:
+    if args.coarse_to_fine or args.surrogate_model is not None:
         gate_report = None if args.skip_gate else run_validation_gate(spec)
         if gate_report is not None and not args.json:
             _print_gate_card(gate_report, spec.name)
-        simp_res, c2f_report = run_coarse_to_fine_simp(spec, polish_iters=args.polish_iters)
+        simp_res, c2f_report = run_coarse_to_fine_simp(
+            spec,
+            polish_iters=args.polish_iters,
+            surrogate_model=args.surrogate_model,
+        )
         ver_report = None if args.skip_verify else verify_optimized_with_calculix(spec, grid, simp_res)
     elif spec.physics == "thermal":
         gate_report = None if args.skip_gate else run_thermal_validation_gate(spec)
@@ -597,8 +602,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("spec", help="path to TOML spec file")
     p_run.add_argument("--skip-gate", action="store_true", help="skip pre-opt CalculiX gate (debug only)")
     p_run.add_argument("--skip-verify", action="store_true", help="skip post-opt solid-only CalculiX check")
-    p_run.add_argument("--coarse-to-fine", action="store_true", help="run fast 2x coarse solve -> trilinear upsample -> fine polish")
+    p_run.add_argument("--coarse-to-fine", action="store_true", help="run fast 2x coarse solve -> upsample -> fine polish")
     p_run.add_argument("--polish-iters", type=int, default=15, help="fine-grid polish iterations for --coarse-to-fine (default: 15)")
+    p_run.add_argument("--surrogate-model", default=None, help="path to .onnx surrogate model (or 'auto') for --coarse-to-fine")
     p_run.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     p_run.set_defaults(func=_cmd_run)
 
@@ -644,6 +650,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         TMValidationGateError,
         TMOptimizationError,
         TMVerifyError,
+        SurrogateError,
         MeshAuditError,
         ValueError,
     ) as exc:
