@@ -95,7 +95,7 @@ static void ke_unit_to_wh8(const double *HEPH_RESTRICT ke_unit, double B[8][9]) 
 }
 
 static inline void wh8_apply_local(
-    const double B[8][9],
+    const double *HEPH_RESTRICT wh8,
     double Ee,
     double wx[8], double wy[8], double wz[8]
 ) {
@@ -104,7 +104,7 @@ static inline void wh8_apply_local(
     wht8_1d(wz);
     double qx[8], qy[8], qz[8];
     for (int r = 0; r < 8; ++r) {
-        const double *br = B[r];
+        const double *br = wh8 + 9 * r;
         const double vx = wx[r ^ 1];
         const double vy = wy[r ^ 2];
         const double vz = wz[r ^ 4];
@@ -119,6 +119,19 @@ static inline void wh8_apply_local(
         wx[j] = qx[j];
         wy[j] = qy[j];
         wz[j] = qz[j];
+    }
+}
+
+HEPH_EXPORT void c3d8_ke_to_wh8(
+    const double *HEPH_RESTRICT ke_unit,
+    double *HEPH_RESTRICT out_wh8
+) {
+    double B[8][9];
+    ke_unit_to_wh8(ke_unit, B);
+    for (int r = 0; r < 8; ++r) {
+        for (int k = 0; k < 9; ++k) {
+            out_wh8[9 * r + k] = B[r][k];
+        }
     }
 }
 
@@ -138,7 +151,7 @@ HEPH_EXPORT void c3d8_ke_wh8_apply(
         wy[j] = ue[base + 1];
         wz[j] = ue[base + 2];
     }
-    wh8_apply_local((const double (*)[9])B, Ee, wx, wy, wz);
+    wh8_apply_local(&B[0][0], Ee, wx, wy, wz);
     for (int j = 0; j < 8; ++j) {
         const int base = 3 * lex[j];
         ye[base + 0] = wx[j];
@@ -150,16 +163,26 @@ HEPH_EXPORT void c3d8_ke_wh8_apply(
 /* Body of c3d8_matvec; expects fixed DOFs of x == 0 and runs inside `#pragma omp parallel`. */
 static inline void matvec_omp_body(
     int nx, int ny, int nz,
-    const double B[8][9],
+    const double *HEPH_RESTRICT wh8,
     const double *HEPH_RESTRICT E_elem,
     const double *HEPH_RESTRICT x,
     double *HEPH_RESTRICT y,
     const uint8_t *HEPH_RESTRICT free_mask
 ) {
-    static const int lex[8] = {0, 1, 3, 2, 4, 5, 7, 6};
     const int nnx = nx + 1;
     const int nny = ny + 1;
-    const int n_dof = 3 * nnx * nny * (nz + 1);
+    const int nxy = nnx * nny;
+    const int n_dof = 3 * nxy * (nz + 1);
+    const int off[8] = {
+        0,
+        3,
+        3 * nnx,
+        3 * (nnx + 1),
+        3 * nxy,
+        3 * (nxy + 1),
+        3 * (nxy + nnx),
+        3 * (nxy + nnx + 1),
+    };
     int i;
     #pragma omp for schedule(static)
     for (i = 0; i < n_dof; ++i) {
@@ -179,24 +202,27 @@ static inline void matvec_omp_body(
                 for (p_idx = 0; p_idx < n_pairs; ++p_idx) {
                     const int ez = cz + 2 * (p_idx / n_ey);
                     const int ey = cy + 2 * (p_idx % n_ey);
+                    const int row_elem_base = nx * (ey + ny * ez);
+                    const int row_node_base = nnx * (ey + nny * ez);
                     for (int ex = cx; ex < nx; ex += 2) {
-                        const double Ee = E_elem[elem_idx(ex, ey, ez, nx, ny)];
-                        int nids[8];
-                        elem_nodes(ex, ey, ez, nnx, nny, nids);
+                        const double Ee = E_elem[ex + row_elem_base];
+                        const int base0 = 3 * (ex + row_node_base);
+                        const double *xb = x + base0;
+                        double *yb = y + base0;
 
                         double wx[8], wy[8], wz[8];
                         for (int j = 0; j < 8; ++j) {
-                            const int base = 3 * nids[lex[j]];
-                            wx[j] = x[base + 0];
-                            wy[j] = x[base + 1];
-                            wz[j] = x[base + 2];
+                            const double *xp = xb + off[j];
+                            wx[j] = xp[0];
+                            wy[j] = xp[1];
+                            wz[j] = xp[2];
                         }
-                        wh8_apply_local(B, Ee, wx, wy, wz);
+                        wh8_apply_local(wh8, Ee, wx, wy, wz);
                         for (int j = 0; j < 8; ++j) {
-                            const int base = 3 * nids[lex[j]];
-                            y[base + 0] += wx[j];
-                            y[base + 1] += wy[j];
-                            y[base + 2] += wz[j];
+                            double *yp = yb + off[j];
+                            yp[0] += wx[j];
+                            yp[1] += wy[j];
+                            yp[2] += wz[j];
                         }
                     }
                 }
@@ -213,17 +239,15 @@ static inline void matvec_omp_body(
 
 HEPH_EXPORT void c3d8_matvec(
     int nx, int ny, int nz,
-    const double *HEPH_RESTRICT ke_unit,
+    const double *HEPH_RESTRICT wh8,
     const double *HEPH_RESTRICT E_elem,
     const double *HEPH_RESTRICT x,
     double *HEPH_RESTRICT y,
     const uint8_t *HEPH_RESTRICT free_mask
 ) {
-    double B[8][9];
-    ke_unit_to_wh8(ke_unit, B);
     #pragma omp parallel
     {
-        matvec_omp_body(nx, ny, nz, (const double (*)[9])B, E_elem, x, y, free_mask);
+        matvec_omp_body(nx, ny, nz, wh8, E_elem, x, y, free_mask);
     }
 }
 
@@ -378,7 +402,7 @@ HEPH_EXPORT void c3d8_apply_dinv(
 
 static inline void block_jacobi_smooth_omp_body(
     int nx, int ny, int nz,
-    const double B[8][9],
+    const double *HEPH_RESTRICT wh8,
     const double *HEPH_RESTRICT E_elem,
     const uint8_t *HEPH_RESTRICT free_mask,
     const double *HEPH_RESTRICT d_inv,
@@ -390,7 +414,7 @@ static inline void block_jacobi_smooth_omp_body(
 ) {
     const int n_nodes = (nx + 1) * (ny + 1) * (nz + 1);
     for (int s = 0; s < n_sweeps; ++s) {
-        matvec_omp_body(nx, ny, nz, B, E_elem, x, tmp_r, free_mask);
+        matvec_omp_body(nx, ny, nz, wh8, E_elem, x, tmp_r, free_mask);
         int nid;
         #pragma omp for schedule(static)
         for (nid = 0; nid < n_nodes; ++nid) {
@@ -408,7 +432,7 @@ static inline void block_jacobi_smooth_omp_body(
 
 HEPH_EXPORT void c3d8_block_jacobi_smooth(
     int nx, int ny, int nz,
-    const double *HEPH_RESTRICT ke_unit,
+    const double *HEPH_RESTRICT wh8,
     const double *HEPH_RESTRICT E_elem,
     const uint8_t *HEPH_RESTRICT free_mask,
     const double *HEPH_RESTRICT d_inv,
@@ -418,11 +442,9 @@ HEPH_EXPORT void c3d8_block_jacobi_smooth(
     double omega,
     int n_sweeps
 ) {
-    double B[8][9];
-    ke_unit_to_wh8(ke_unit, B);
     #pragma omp parallel
     {
-        block_jacobi_smooth_omp_body(nx, ny, nz, (const double (*)[9])B, E_elem, free_mask, d_inv, b, x, tmp_r, omega, n_sweeps);
+        block_jacobi_smooth_omp_body(nx, ny, nz, wh8, E_elem, free_mask, d_inv, b, x, tmp_r, omega, n_sweeps);
     }
 }
 
@@ -568,38 +590,47 @@ HEPH_EXPORT void c3d8_prolong_add(
 
 HEPH_EXPORT void c3d8_elem_ce(
     int nx, int ny, int nz,
-    const double *HEPH_RESTRICT ke_unit,
+    const double *HEPH_RESTRICT wh8,
     const double *HEPH_RESTRICT u,
     double *HEPH_RESTRICT out_ce
 ) {
-    static const int lex[8] = {0, 1, 3, 2, 4, 5, 7, 6};
     const int nnx = nx + 1;
     const int nny = ny + 1;
+    const int nxy = nnx * nny;
     const int n_pairs = nz * ny;
-    double B[8][9];
-    ke_unit_to_wh8(ke_unit, B);
+    const int off[8] = {
+        0,
+        3,
+        3 * nnx,
+        3 * (nnx + 1),
+        3 * nxy,
+        3 * (nxy + 1),
+        3 * (nxy + nnx),
+        3 * (nxy + nnx + 1),
+    };
 
     int p_idx;
     #pragma omp parallel for schedule(static)
     for (p_idx = 0; p_idx < n_pairs; ++p_idx) {
         const int ez = p_idx / ny;
         const int ey = p_idx % ny;
+        const int row_elem_base = nx * (ey + ny * ez);
+        const int row_node_base = nnx * (ey + nny * ez);
         for (int ex = 0; ex < nx; ++ex) {
-            int nids[8];
-            elem_nodes(ex, ey, ez, nnx, nny, nids);
+            const double *ub = u + 3 * (ex + row_node_base);
             double wx[8], wy[8], wz[8];
             for (int j = 0; j < 8; ++j) {
-                const int base = 3 * nids[lex[j]];
-                wx[j] = u[base + 0];
-                wy[j] = u[base + 1];
-                wz[j] = u[base + 2];
+                const double *up = ub + off[j];
+                wx[j] = up[0];
+                wy[j] = up[1];
+                wz[j] = up[2];
             }
             wht8_1d(wx);
             wht8_1d(wy);
             wht8_1d(wz);
             double ce = 0.0;
             for (int r = 0; r < 8; ++r) {
-                const double *br = B[r];
+                const double *br = wh8 + 9 * r;
                 const double vx = wx[r ^ 1];
                 const double vy = wy[r ^ 2];
                 const double vz = wz[r ^ 4];
@@ -608,7 +639,7 @@ HEPH_EXPORT void c3d8_elem_ce(
                 const double tz = br[6] * vx + br[7] * vy + br[8] * vz;
                 ce += vx * tx + vy * ty + vz * tz;
             }
-            out_ce[elem_idx(ex, ey, ez, nx, ny)] = ce;
+            out_ce[ex + row_elem_base] = ce;
         }
     }
 }
@@ -752,7 +783,7 @@ HEPH_EXPORT void c3d8_bsr3_smooth(
 
 HEPH_EXPORT void c3d8_level0_down(
     int nx, int ny, int nz,
-    const double *HEPH_RESTRICT ke_unit,
+    const double *HEPH_RESTRICT wh8,
     const double *HEPH_RESTRICT E_elem,
     const uint8_t *HEPH_RESTRICT free_mask,
     const double *HEPH_RESTRICT d_inv,
@@ -767,17 +798,15 @@ HEPH_EXPORT void c3d8_level0_down(
 ) {
     const int n_nodes = (nx + 1) * (ny + 1) * (nz + 1);
     const int n_dof = 3 * n_nodes;
-    double B[8][9];
-    ke_unit_to_wh8(ke_unit, B);
     #pragma omp parallel
     {
         apply_dinv_omp_body(n_nodes, d_inv, free_mask, b, x, omega);
         if (n_pre_smooth > 1) {
             block_jacobi_smooth_omp_body(
-                nx, ny, nz, (const double (*)[9])B, E_elem, free_mask, d_inv, b, x, tmp_r, omega, n_pre_smooth - 1
+                nx, ny, nz, wh8, E_elem, free_mask, d_inv, b, x, tmp_r, omega, n_pre_smooth - 1
             );
         }
-        matvec_omp_body(nx, ny, nz, (const double (*)[9])B, E_elem, x, tmp_r, free_mask);
+        matvec_omp_body(nx, ny, nz, wh8, E_elem, x, tmp_r, free_mask);
         int i;
         #pragma omp for schedule(static)
         for (i = 0; i < n_dof; ++i) {
@@ -789,7 +818,7 @@ HEPH_EXPORT void c3d8_level0_down(
 
 HEPH_EXPORT void c3d8_level0_up(
     int nx, int ny, int nz,
-    const double *HEPH_RESTRICT ke_unit,
+    const double *HEPH_RESTRICT wh8,
     const double *HEPH_RESTRICT E_elem,
     const uint8_t *HEPH_RESTRICT free_mask,
     const double *HEPH_RESTRICT d_inv,
@@ -801,13 +830,11 @@ HEPH_EXPORT void c3d8_level0_up(
     int sx, int sy, int sz,
     const double *HEPH_RESTRICT e_coarse
 ) {
-    double B[8][9];
-    ke_unit_to_wh8(ke_unit, B);
     #pragma omp parallel
     {
         prolong_add_omp_body(nx, ny, nz, sx, sy, sz, e_coarse, x, free_mask);
         block_jacobi_smooth_omp_body(
-            nx, ny, nz, (const double (*)[9])B, E_elem, free_mask, d_inv, b, x, tmp_r, omega, n_post_smooth
+            nx, ny, nz, wh8, E_elem, free_mask, d_inv, b, x, tmp_r, omega, n_post_smooth
         );
     }
 }

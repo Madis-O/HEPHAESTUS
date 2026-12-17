@@ -65,7 +65,9 @@ def level1_matrix(
     if level1_map is not None:
         indptr, indices, map_idx, nnz = level1_map
         data = np.bincount(map_idx, weights=vals, minlength=nnz)
-        return sparse.csr_matrix((data, indices, indptr), shape=(n_coarse_dof, n_coarse_dof), copy=False)
+        K = sparse.csr_matrix((data, indices, indptr), shape=(n_coarse_dof, n_coarse_dof), copy=False)
+        K.has_canonical_format = True
+        return K
     K = sparse.coo_matrix((vals, (coarse_rows, coarse_cols)), shape=(n_coarse_dof, n_coarse_dof)).tocsr()
     K.sum_duplicates()
     return K
@@ -91,14 +93,40 @@ def prolongation(fine_dims: tuple[int, int, int], stride: tuple[int, int, int]) 
     return sparse.kron(p_node, sparse.identity(3, format="csr"), format="csr")
 
 
-def with_bcs(K: sparse.csr_matrix, free_mask: np.ndarray) -> sparse.csr_matrix:
-    """zero clamped rows/cols, 1 on their diagonal so the level stays SPD and block-aligned"""
+def build_bc_mask(K: sparse.csr_matrix, free_mask: np.ndarray) -> tuple[np.ndarray, np.ndarray, int, bool]:
+    """Precompute (zero_idx, diag_idx, nnz, all_clamped_on_diag) for repeated with_bcs calls."""
     free = np.asarray(free_mask, dtype=np.bool_)
     n_dof = int(K.shape[0])
+    rows = np.repeat(np.arange(n_dof, dtype=K.indices.dtype), np.diff(K.indptr))
+    cols = K.indices
+    clamped = ~free
+    zero_idx = np.flatnonzero(clamped[rows] | clamped[cols]).astype(np.int32, copy=False)
+    diag_idx = np.flatnonzero((rows == cols) & clamped[rows]).astype(np.int32, copy=False)
+    all_on_diag = int(diag_idx.size) == int(np.sum(clamped))
+    return zero_idx, diag_idx, int(K.nnz), all_on_diag
+
+
+def with_bcs(
+    K: sparse.csr_matrix,
+    free_mask: np.ndarray,
+    bc_mask: tuple[np.ndarray, np.ndarray, int, bool] | None = None,
+) -> sparse.csr_matrix:
+    """zero clamped rows/cols, 1 on their diagonal so the level stays SPD and block-aligned"""
     if not K.has_canonical_format:
         K = K.copy()
         K.sum_duplicates()
         K.sort_indices()
+    if bc_mask is not None:
+        zero_idx, diag_idx, expected_nnz, all_on_diag = bc_mask
+        if all_on_diag and K.nnz == expected_nnz:
+            data = K.data.copy()
+            data[zero_idx] = 0.0
+            data[diag_idx] = 1.0
+            out = sparse.csr_matrix((data, K.indices, K.indptr), shape=K.shape, copy=False)
+            out.has_canonical_format = True
+            return out
+    free = np.asarray(free_mask, dtype=np.bool_)
+    n_dof = int(K.shape[0])
     rows = np.repeat(np.arange(n_dof, dtype=K.indices.dtype), np.diff(K.indptr))
     cols = K.indices
     data = K.data.copy()
@@ -108,6 +136,8 @@ def with_bcs(K: sparse.csr_matrix, free_mask: np.ndarray) -> sparse.csr_matrix:
     n_clamped = int(np.sum(clamped))
     if int(np.sum(clamped_diag)) == n_clamped:
         data[clamped_diag] = 1.0
-        return sparse.csr_matrix((data, K.indices, K.indptr), shape=K.shape, copy=False)
+        out = sparse.csr_matrix((data, K.indices, K.indptr), shape=K.shape, copy=False)
+        out.has_canonical_format = True
+        return out
     out = sparse.csr_matrix((data, K.indices, K.indptr), shape=K.shape, copy=False)
     return (out + sparse.diags(clamped.astype(np.float64))).tocsr()

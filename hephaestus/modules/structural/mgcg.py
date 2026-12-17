@@ -242,6 +242,7 @@ def _compile_and_load_lib() -> ctypes.CDLL | None:
     ]
     lib.c3d8_pcg_axpy_norm2.restype = ctypes.c_double
     lib.c3d8_pcg_xpby.argtypes = [ctypes.c_int, ctypes.c_double, _C_DBL_PTR, _C_DBL_PTR]
+    lib.c3d8_ke_to_wh8.argtypes = [_C_DBL_PTR, _C_DBL_PTR]
     lib.c3d8_ke_wh8_apply.argtypes = [_C_DBL_PTR, ctypes.c_double, _C_DBL_PTR, _C_DBL_PTR]
 
     _LIB_CACHE = lib
@@ -282,6 +283,9 @@ class _MGLevel:
     bsr_csr_all_valid: bool = False
     bsr_csr_nnz: int = -1
     P: sparse.csr_matrix | None = None       # prolongation to this level from the next one
+    PT: sparse.csr_matrix | None = None      # cached transpose P^T in CSR for prepare()
+    ke_wh8: np.ndarray | None = None         # precomputed 8x(3x3) Walsh-Hadamard blocks (72 doubles)
+    bc_mask: tuple[np.ndarray, np.ndarray, int, bool] | None = None  # cached with_bcs indices
 
 
 class MGCGSolver:
@@ -360,6 +364,8 @@ class MGCGSolver:
         if self.supported:
             # galerkin setup: child blocks for level 0 -> 1, coarse gather indices, sparse P below that
             l0, l1 = self.levels[0], self.levels[1]
+            l0.ke_wh8 = np.empty(72, dtype=np.float64)
+            self.lib.c3d8_ke_to_wh8(_dptr(l0.ke_unit), _dptr(l0.ke_wh8))
             self._blocks = galerkin.child_blocks(l0.ke_unit, l0.stride_to_next)
             dofs = l1.grid.elem_dofs
             self._l1_rows = np.repeat(dofs, 24, axis=1).ravel()
@@ -369,6 +375,7 @@ class MGCGSolver:
                 if lvl.stride_to_next is not None:
                     g = lvl.grid
                     lvl.P = galerkin.prolongation((g.nx, g.ny, g.nz), lvl.stride_to_next)
+                    lvl.PT = lvl.P.T.tocsr()
             ndof0 = l0.grid.n_dof
             self._b_buf = np.zeros(ndof0, dtype=np.float64)
             self._u_buf = np.zeros(ndof0, dtype=np.float64)
@@ -407,15 +414,17 @@ class MGCGSolver:
             level1_map=self._l1_map,
         )
         for lvl in self.levels[1:]:
-            K_bc_csr = galerkin.with_bcs(K, lvl.free_mask)
+            if not K.has_canonical_format:
+                K = K.copy()
+                K.sum_duplicates()
+                K.sort_indices()
+            if lvl.bc_mask is None or K.nnz != lvl.bc_mask[2]:
+                lvl.bc_mask = galerkin.build_bc_mask(K, lvl.free_mask)
+            K_bc_csr = galerkin.with_bcs(K, lvl.free_mask, bc_mask=lvl.bc_mask)
             if lvl.stride_to_next is None:
                 lvl.K_bc = K_bc_csr
                 lvl.coarse_lu = spla.splu(K_bc_csr.tocsc())
                 break
-            if not K_bc_csr.has_canonical_format:
-                K_bc_csr = K_bc_csr.copy()
-                K_bc_csr.sum_duplicates()
-                K_bc_csr.sort_indices()
             if lvl.bsr_src_idx is None or K_bc_csr.nnz != lvl.bsr_csr_nnz:
                 probe = sparse.csr_matrix(
                     (np.arange(1, K_bc_csr.nnz + 1, dtype=np.float64), K_bc_csr.indices, K_bc_csr.indptr),
@@ -453,7 +462,7 @@ class MGCGSolver:
                 _dptr(lvl.bsr_data),
                 _dptr(lvl.d_inv),
             )
-            K = (lvl.P.T @ K @ lvl.P).tocsr()
+            K = (lvl.PT @ K @ lvl.P).tocsr()
 
     def _v_cycle_sparse(self, lvl_idx: int, b: np.ndarray, x: np.ndarray) -> None:
         """same symmetric V-cycle as level 0 but on the assembled galerkin matrices"""
@@ -531,7 +540,7 @@ class MGCGSolver:
 
         sx, sy, sz = lvl.stride_to_next
         nxt = self.levels[lvl_idx + 1]
-        ke_p = _dptr(lvl.ke_unit)
+        wh8_p = _dptr(lvl.ke_wh8)
         e_p = _dptr(lvl.e_elem)
         fmask_p = _u8ptr(lvl.free_mask)
         dinv_p = _dptr(lvl.d_inv)
@@ -540,13 +549,13 @@ class MGCGSolver:
         r_p = _dptr(lvl.r_buf)
 
         self.lib.c3d8_level0_down(
-            g.nx, g.ny, g.nz, ke_p, e_p, fmask_p, dinv_p,
+            g.nx, g.ny, g.nz, wh8_p, e_p, fmask_p, dinv_p,
             b_p, x_p, r_p, self.OMEGA, self.N_SMOOTH,
             sx, sy, sz, _dptr(nxt.b_buf), _u8ptr(nxt.free_mask),
         )
         self._v_cycle(lvl_idx + 1, nxt.b_buf, nxt.x_buf)
         self.lib.c3d8_level0_up(
-            g.nx, g.ny, g.nz, ke_p, e_p, fmask_p, dinv_p,
+            g.nx, g.ny, g.nz, wh8_p, e_p, fmask_p, dinv_p,
             b_p, x_p, r_p, self.OMEGA, self.N_SMOOTH,
             sx, sy, sz, _dptr(nxt.x_buf),
         )
@@ -556,14 +565,14 @@ class MGCGSolver:
         g = lvl0.grid
         self.lib.c3d8_matvec(
             g.nx, g.ny, g.nz,
-            _dptr(lvl0.ke_unit), _dptr(lvl0.e_elem), _dptr(x), _dptr(y), _u8ptr(lvl0.free_mask),
+            _dptr(lvl0.ke_wh8), _dptr(lvl0.e_elem), _dptr(x), _dptr(y), _u8ptr(lvl0.free_mask),
         )
 
     def elem_ce(self, u: np.ndarray) -> np.ndarray:
         lvl0 = self.levels[0]
         g = lvl0.grid
         out = np.empty(g.n_elem, dtype=np.float64)
-        self.lib.c3d8_elem_ce(g.nx, g.ny, g.nz, _dptr(lvl0.ke_unit), _dptr(u), _dptr(out))
+        self.lib.c3d8_elem_ce(g.nx, g.ny, g.nz, _dptr(lvl0.ke_wh8), _dptr(u), _dptr(out))
         return out
 
     def solve_one(
@@ -573,7 +582,7 @@ class MGCGSolver:
         lvl0 = self.levels[0]
         g0 = lvl0.grid
         ndof = g0.n_dof
-        ke_p = _dptr(lvl0.ke_unit)
+        wh8_p = _dptr(lvl0.ke_wh8)
         e_p = _dptr(lvl0.e_elem)
         fmask_p = _u8ptr(lvl0.free_mask)
 
@@ -596,7 +605,7 @@ class MGCGSolver:
         else:
             u.fill(0.0)
 
-        self.lib.c3d8_matvec(g0.nx, g0.ny, g0.nz, ke_p, e_p, _dptr(u), _dptr(Ap), fmask_p)
+        self.lib.c3d8_matvec(g0.nx, g0.ny, g0.nz, wh8_p, e_p, _dptr(u), _dptr(Ap), fmask_p)
         r_norm2 = self.lib.c3d8_sub_norm2(ndof, _dptr(b), _dptr(Ap), _dptr(r))
         rel = math.sqrt(r_norm2) / b_norm
         if rel <= rtol:
@@ -611,7 +620,7 @@ class MGCGSolver:
         tol_abs = rtol * b_norm
         tol_abs2 = tol_abs * tol_abs
         for it in range(1, maxiter + 1):
-            self.lib.c3d8_matvec(g0.nx, g0.ny, g0.nz, ke_p, e_p, _dptr(p), _dptr(Ap), fmask_p)
+            self.lib.c3d8_matvec(g0.nx, g0.ny, g0.nz, wh8_p, e_p, _dptr(p), _dptr(Ap), fmask_p)
             pAp = self.lib.c3d8_dot(ndof, _dptr(p), _dptr(Ap))
             if not math.isfinite(pAp) or pAp <= 0.0:
                 return None
@@ -620,7 +629,7 @@ class MGCGSolver:
 
             if r_norm2 <= tol_abs2:
                 # check true residual against K u - b to guard against drift
-                self.lib.c3d8_matvec(g0.nx, g0.ny, g0.nz, ke_p, e_p, _dptr(u), _dptr(Ap), fmask_p)
+                self.lib.c3d8_matvec(g0.nx, g0.ny, g0.nz, wh8_p, e_p, _dptr(u), _dptr(Ap), fmask_p)
                 true_norm2 = self.lib.c3d8_sub_norm2(ndof, _dptr(b), _dptr(Ap), _dptr(r))
                 true_rel = math.sqrt(true_norm2) / b_norm
                 if true_rel <= max(1e-5, 5.0 * rtol):
