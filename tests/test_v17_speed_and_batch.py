@@ -144,6 +144,44 @@ class V17SpeedAndBatchTests(unittest.TestCase):
                     1e-4,
                 )
 
+    def test_longest_first_and_weighted_threads_14cap(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        mac_specs = [
+            root / "specs" / "mac_shin.toml",
+            root / "specs" / "mac_body.toml",
+            root / "specs" / "mac_abad.toml",
+            root / "out" / "thigh_2mm.toml",
+        ]
+        if all(p.is_file() for p in mac_specs):
+            works = [api._estimate_spec_work(p) for p in mac_specs]
+            order = sorted(range(len(mac_specs)), key=lambda i: (-works[i], i))
+            self.assertEqual([mac_specs[i].stem for i in order], ["mac_abad", "mac_body", "thigh_2mm", "mac_shin"])
+            alloc = api._allocate_weighted_threads([works[i] for i in order], 14)
+            self.assertEqual(alloc, [5, 4, 3, 2])
+            self.assertEqual(sum(alloc), 14)
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            small = p / "small.toml"
+            large = p / "large.toml"
+            small.write_text(_tiny_cantilever_toml(p / "small.stl"), encoding="utf-8")
+            large_txt = _tiny_cantilever_toml(p / "large.stl").replace("length_mm = 64.0", "length_mm = 96.0")
+            large.write_text(large_txt, encoding="utf-8")
+
+            batch = api.run_batch(
+                [small, large],
+                workers=2,
+                threads_per_worker=None,
+                max_total_threads=6,
+                skip_gate=True,
+                skip_verify=True,
+            )
+            self.assertEqual(batch["launch_order"], [str(large), str(small)])
+            self.assertEqual([r["spec_path"] for r in batch["runs"]], [str(small), str(large)])
+            t_small, t_large = batch["runs"][0]["threads"], batch["runs"][1]["threads"]
+            self.assertGreaterEqual(t_large, t_small)
+            self.assertLessEqual(t_small + t_large, 6)
+
 
 if __name__ == "__main__":
     unittest.main()

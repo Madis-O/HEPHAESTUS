@@ -479,10 +479,57 @@ def run_sweep(
     )
 
 
+def _estimate_spec_work(spec_path: str | Path) -> float:
+    """Estimate relative FEA solve cost as grid elements multiplied by distinct load groups."""
+    spec = load_spec(spec_path)
+    ds = spec.design_space
+    n_elem = float(ds.nx * ds.ny * ds.nz)
+    if spec.physics == "thermal":
+        n_groups = max(1, len(spec.heat_loads))
+    else:
+        seen_groups: set[str] = set()
+        ungrouped = 0
+        for lc in spec.loads:
+            if lc.group is None:
+                ungrouped += 1
+            else:
+                seen_groups.add(lc.group)
+        n_groups = ungrouped + len(seen_groups)
+        if spec.physics == "thermomechanical":
+            n_groups += len(spec.heat_loads)
+        n_groups = max(1, n_groups)
+    return n_elem * float(n_groups)
+
+
+def _allocate_weighted_threads(weights: list[float], max_total_threads: int) -> list[int]:
+    """Allocate integer threads >= 1 summing to <= max_total_threads weighted by w**1.5."""
+    if max_total_threads < 1:
+        raise ValueError(f"max_total_threads must be >= 1, got {max_total_threads}")
+    n = len(weights)
+    if n == 0:
+        return []
+    if max_total_threads <= n:
+        return [1] * n
+
+    scaled = [max(float(w), 1e-12) ** 1.5 for w in weights]
+    total_w = sum(scaled)
+    extra = int(max_total_threads) - n
+    raw_extra = [extra * (s / total_w) for s in scaled]
+    floors = [int(x) for x in raw_extra]
+    alloc = [1 + f for f in floors]
+    rem = extra - sum(floors)
+    if rem > 0:
+        order = sorted(range(n), key=lambda i: (-(raw_extra[i] - floors[i]), -scaled[i], i))
+        for idx in order[:rem]:
+            alloc[idx] += 1
+    return alloc
+
+
 def run_batch(
     spec_paths: list[str | Path],
     workers: int = 2,
     threads_per_worker: int | None = None,
+    max_total_threads: int = 14,
     coarse_to_fine: bool = False,
     polish_iters: int = 15,
     surrogate_model: str | Path | None = None,
@@ -490,11 +537,13 @@ def run_batch(
     skip_gate: bool = True,
     skip_verify: bool = True,
 ) -> dict[str, Any]:
-    """Run multiple independent spec files in parallel OS processes with partitioned CPU threads."""
+    """Run multiple independent spec files in parallel OS processes, longest-job-first with weighted threads."""
     if not spec_paths:
         raise ValueError("spec_paths cannot be empty")
     if workers < 1:
         raise ValueError(f"workers must be >= 1, got {workers}")
+    if max_total_threads < 1:
+        raise ValueError(f"max_total_threads must be >= 1, got {max_total_threads}")
     if gpu_workers < 0:
         raise ValueError(f"gpu_workers must be >= 0, got {gpu_workers}")
     if gpu_workers > 0:
@@ -508,16 +557,23 @@ def run_batch(
             )
 
     n_workers = max(1, min(int(workers), len(spec_paths)))
-    tpw = (
-        max(1, (os.cpu_count() or 4) // n_workers)
-        if threads_per_worker is None
-        else max(1, int(threads_per_worker))
-    )
+    works = [_estimate_spec_work(sp) for sp in spec_paths]
+    launch_indices = sorted(range(len(spec_paths)), key=lambda i: (-works[i], i))
 
-    def _run_one(item: tuple[int, str | Path]) -> dict[str, Any]:
-        idx, sp = item
-        use_gpu = idx < gpu_workers
-        cmd = [sys.executable, "-m", "hephaestus", "run", str(sp), "--threads", str(tpw), "--json"]
+    if threads_per_worker is None:
+        if n_workers == len(spec_paths) and max_total_threads >= n_workers:
+            ordered_threads = _allocate_weighted_threads([works[i] for i in launch_indices], int(max_total_threads))
+        else:
+            tpw_slot = max(1, int(max_total_threads) // n_workers)
+            ordered_threads = [tpw_slot] * len(launch_indices)
+    else:
+        tpw_fixed = max(1, int(threads_per_worker))
+        ordered_threads = [tpw_fixed] * len(launch_indices)
+
+    def _run_one(item: tuple[int, int, str | Path, int]) -> tuple[int, dict[str, Any]]:
+        launch_pos, orig_idx, sp, worker_threads = item
+        use_gpu = launch_pos < gpu_workers
+        cmd = [sys.executable, "-m", "hephaestus", "run", str(sp), "--threads", str(worker_threads), "--json"]
         if skip_gate:
             cmd.append("--skip-gate")
         if skip_verify:
@@ -530,9 +586,9 @@ def run_batch(
             cmd.append("--gpu")
 
         env = dict(os.environ)
-        env["OMP_NUM_THREADS"] = str(tpw)
-        env["MKL_NUM_THREADS"] = str(tpw)
-        env["OPENBLAS_NUM_THREADS"] = str(tpw)
+        env["OMP_NUM_THREADS"] = str(worker_threads)
+        env["MKL_NUM_THREADS"] = str(worker_threads)
+        env["OPENBLAS_NUM_THREADS"] = str(worker_threads)
 
         t0 = time.perf_counter()
         proc = subprocess.run(cmd, capture_output=True, text=True, env=env, check=False)
@@ -541,23 +597,36 @@ def run_batch(
             tail = (proc.stdout + "\n" + proc.stderr)[-1200:]
             raise RuntimeError(f"batch worker failed on {sp} (rc={proc.returncode}):\n{tail}")
         data = json.loads(proc.stdout)
-        return {
+        return orig_idx, {
             "spec_path": str(sp),
             "provider": "cuda" if use_gpu else "cpu",
-            "threads": tpw,
+            "threads": worker_threads,
+            "est_work": round(works[orig_idx], 1),
             "wall_time_s": round(dt, 3),
             "result": data,
         }
 
+    scheduled = [
+        (launch_pos, orig_idx, spec_paths[orig_idx], ordered_threads[launch_pos])
+        for launch_pos, orig_idx in enumerate(launch_indices)
+    ]
+
     t_all = time.perf_counter()
     with ThreadPoolExecutor(max_workers=n_workers) as pool:
-        results = list(pool.map(_run_one, enumerate(spec_paths)))
+        indexed_results = list(pool.map(_run_one, scheduled))
     total_wall = time.perf_counter() - t_all
+
+    by_orig = dict(indexed_results)
+    results = [by_orig[i] for i in range(len(spec_paths))]
     sum_worker = sum(r["wall_time_s"] for r in results)
+    unique_t = set(ordered_threads)
+    tpw_summary: int | str = ordered_threads[0] if len(unique_t) == 1 else "/".join(str(t) for t in ordered_threads)
     return {
         "n_specs": len(spec_paths),
         "workers": n_workers,
-        "threads_per_worker": tpw,
+        "threads_per_worker": tpw_summary,
+        "max_total_threads": int(max_total_threads),
+        "launch_order": [str(spec_paths[i]) for i in launch_indices],
         "gpu_workers": gpu_workers,
         "total_wall_s": round(total_wall, 3),
         "sum_worker_s": round(sum_worker, 3),
