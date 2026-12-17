@@ -23,6 +23,14 @@ def run_shin_4mm_case() -> dict:
     from hephaestus.modules.structural.simp import run_simp
     from hephaestus.surrogate.coarse_to_fine import build_coarse_spec
 
+    env_stl = ROOT / "out" / "mac_shin_envelope.stl"
+    if not env_stl.is_file():
+        subprocess.run(
+            [sys.executable, str(ROOT / "specs" / "mac_shin_envelope.py")],
+            cwd=str(ROOT),
+            check=True,
+        )
+
     spec_2mm = load_spec(ROOT / "specs" / "mac_shin.toml")
     spec_4mm = build_coarse_spec(spec_2mm, factor=2)
     res = run_simp(
