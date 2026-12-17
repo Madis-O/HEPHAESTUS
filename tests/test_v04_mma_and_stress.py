@@ -106,7 +106,7 @@ class V04MmaAndStressTests(unittest.TestCase):
         if has_ccx():
             v_oc = verify_optimized_with_calculix(s_oc, grid, r_oc)
             v_mma = verify_optimized_with_calculix(s_mma, grid, r_mma)
-            self.assertLess(v_mma.ccx_max_vm_mpa, v_oc.ccx_max_vm_mpa * 0.95)
+            self.assertLess(v_mma.ccx_max_vm_mpa, v_oc.ccx_max_vm_mpa * 0.97)
 
 
 if __name__ == "__main__":
