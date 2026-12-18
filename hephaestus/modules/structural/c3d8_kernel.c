@@ -2,6 +2,7 @@
  * 8-color element sweeps give zero-atomic-contention matvec/diag and zero global K in RAM.
  */
 
+#include <math.h>
 #include <stdint.h>
 #include <stddef.h>
 
@@ -409,11 +410,13 @@ static inline void block_jacobi_smooth_omp_body(
     const double *HEPH_RESTRICT b,
     double *HEPH_RESTRICT x,
     double *HEPH_RESTRICT tmp_r,
-    double omega,
-    int n_sweeps
+    const double *HEPH_RESTRICT omegas,
+    int n_sweeps,
+    int reverse
 ) {
     const int n_nodes = (nx + 1) * (ny + 1) * (nz + 1);
     for (int s = 0; s < n_sweeps; ++s) {
+        const double omega = reverse ? omegas[n_sweeps - 1 - s] : omegas[s];
         matvec_omp_body(nx, ny, nz, wh8, E_elem, x, tmp_r, free_mask);
         int nid;
         #pragma omp for schedule(static)
@@ -442,9 +445,16 @@ HEPH_EXPORT void c3d8_block_jacobi_smooth(
     double omega,
     int n_sweeps
 ) {
+    double w_buf[16];
+    for (int k = 0; k < 16; ++k) w_buf[k] = omega;
     #pragma omp parallel
     {
-        block_jacobi_smooth_omp_body(nx, ny, nz, wh8, E_elem, free_mask, d_inv, b, x, tmp_r, omega, n_sweeps);
+        for (int off = 0; off < n_sweeps; off += 16) {
+            const int chunk = (n_sweeps - off < 16) ? (n_sweeps - off) : 16;
+            block_jacobi_smooth_omp_body(
+                nx, ny, nz, wh8, E_elem, free_mask, d_inv, b, x, tmp_r, w_buf, chunk, 0
+            );
+        }
     }
 }
 
@@ -780,18 +790,22 @@ static inline void bsr3_smooth_omp_body(
     const double *HEPH_RESTRICT b,
     double *HEPH_RESTRICT x,
     double *HEPH_RESTRICT tmp_r,
-    double omega,
-    int n_sweeps
+    const double *HEPH_RESTRICT omegas,
+    int n_sweeps,
+    int reverse
 ) {
     const int n_dof = 3 * n_nodes;
     int s = 0;
     while (s + 1 < n_sweeps) {
-        bsr3_step_omp_body(n_nodes, indptr, indices, data, free_mask, d_inv, b, x, tmp_r, omega);
-        bsr3_step_omp_body(n_nodes, indptr, indices, data, free_mask, d_inv, b, tmp_r, x, omega);
+        const double w0 = reverse ? omegas[n_sweeps - 1 - s] : omegas[s];
+        const double w1 = reverse ? omegas[n_sweeps - 2 - s] : omegas[s + 1];
+        bsr3_step_omp_body(n_nodes, indptr, indices, data, free_mask, d_inv, b, x, tmp_r, w0);
+        bsr3_step_omp_body(n_nodes, indptr, indices, data, free_mask, d_inv, b, tmp_r, x, w1);
         s += 2;
     }
     if (s < n_sweeps) {
-        bsr3_step_omp_body(n_nodes, indptr, indices, data, free_mask, d_inv, b, x, tmp_r, omega);
+        const double w0 = reverse ? omegas[n_sweeps - 1 - s] : omegas[s];
+        bsr3_step_omp_body(n_nodes, indptr, indices, data, free_mask, d_inv, b, x, tmp_r, w0);
         int i;
         #pragma omp for schedule(static)
         for (i = 0; i < n_dof; ++i) {
@@ -813,9 +827,16 @@ HEPH_EXPORT void c3d8_bsr3_smooth(
     double omega,
     int n_sweeps
 ) {
+    double w_buf[16];
+    for (int k = 0; k < 16; ++k) w_buf[k] = omega;
     #pragma omp parallel
     {
-        bsr3_smooth_omp_body(n_nodes, indptr, indices, data, free_mask, d_inv, b, x, tmp_r, omega, n_sweeps);
+        for (int off = 0; off < n_sweeps; off += 16) {
+            const int chunk = (n_sweeps - off < 16) ? (n_sweeps - off) : 16;
+            bsr3_smooth_omp_body(
+                n_nodes, indptr, indices, data, free_mask, d_inv, b, x, tmp_r, w_buf, chunk, 0
+            );
+        }
     }
 }
 
@@ -828,7 +849,7 @@ HEPH_EXPORT void c3d8_level0_down(
     const double *HEPH_RESTRICT b,
     double *HEPH_RESTRICT x,
     double *HEPH_RESTRICT tmp_r,
-    double omega,
+    const double *HEPH_RESTRICT omegas,
     int n_pre_smooth,
     int sx, int sy, int sz,
     double *HEPH_RESTRICT r_coarse,
@@ -838,11 +859,18 @@ HEPH_EXPORT void c3d8_level0_down(
     const int n_dof = 3 * n_nodes;
     #pragma omp parallel
     {
-        apply_dinv_omp_body(n_nodes, d_inv, free_mask, b, x, omega);
-        if (n_pre_smooth > 1) {
-            block_jacobi_smooth_omp_body(
-                nx, ny, nz, wh8, E_elem, free_mask, d_inv, b, x, tmp_r, omega, n_pre_smooth - 1
-            );
+        if (n_pre_smooth > 0) {
+            apply_dinv_omp_body(n_nodes, d_inv, free_mask, b, x, omegas[0]);
+            if (n_pre_smooth > 1) {
+                block_jacobi_smooth_omp_body(
+                    nx, ny, nz, wh8, E_elem, free_mask, d_inv, b, x, tmp_r,
+                    omegas + 1, n_pre_smooth - 1, 0
+                );
+            }
+        } else {
+            int zi;
+            #pragma omp for schedule(static)
+            for (zi = 0; zi < n_dof; ++zi) x[zi] = 0.0;
         }
         matvec_omp_body(nx, ny, nz, wh8, E_elem, x, tmp_r, free_mask);
         int i;
@@ -863,7 +891,7 @@ HEPH_EXPORT void c3d8_level0_up(
     const double *HEPH_RESTRICT b,
     double *HEPH_RESTRICT x,
     double *HEPH_RESTRICT tmp_r,
-    double omega,
+    const double *HEPH_RESTRICT omegas,
     int n_post_smooth,
     int sx, int sy, int sz,
     const double *HEPH_RESTRICT e_coarse
@@ -872,7 +900,7 @@ HEPH_EXPORT void c3d8_level0_up(
     {
         prolong_add_omp_body(nx, ny, nz, sx, sy, sz, e_coarse, x, free_mask);
         block_jacobi_smooth_omp_body(
-            nx, ny, nz, wh8, E_elem, free_mask, d_inv, b, x, tmp_r, omega, n_post_smooth
+            nx, ny, nz, wh8, E_elem, free_mask, d_inv, b, x, tmp_r, omegas, n_post_smooth, 1
         );
     }
 }
@@ -888,19 +916,27 @@ HEPH_EXPORT void c3d8_bsr3_down(
     const double *HEPH_RESTRICT b,
     double *HEPH_RESTRICT x,
     double *HEPH_RESTRICT tmp_r,
-    double omega,
+    const double *HEPH_RESTRICT omegas,
     int n_pre_smooth,
     int sx, int sy, int sz,
     double *HEPH_RESTRICT r_coarse,
     const uint8_t *HEPH_RESTRICT coarse_free_mask
 ) {
+    const int n_dof = 3 * n_nodes;
     #pragma omp parallel
     {
-        apply_dinv_omp_body(n_nodes, d_inv, free_mask, b, x, omega);
-        if (n_pre_smooth > 1) {
-            bsr3_smooth_omp_body(
-                n_nodes, indptr, indices, data, free_mask, d_inv, b, x, tmp_r, omega, n_pre_smooth - 1
-            );
+        if (n_pre_smooth > 0) {
+            apply_dinv_omp_body(n_nodes, d_inv, free_mask, b, x, omegas[0]);
+            if (n_pre_smooth > 1) {
+                bsr3_smooth_omp_body(
+                    n_nodes, indptr, indices, data, free_mask, d_inv, b, x, tmp_r,
+                    omegas + 1, n_pre_smooth - 1, 0
+                );
+            }
+        } else {
+            int zi;
+            #pragma omp for schedule(static)
+            for (zi = 0; zi < n_dof; ++zi) x[zi] = 0.0;
         }
         bsr3_residual_omp_body(n_nodes, indptr, indices, data, b, x, tmp_r);
         restrict_omp_body(nx, ny, nz, sx, sy, sz, tmp_r, r_coarse, coarse_free_mask);
@@ -918,7 +954,7 @@ HEPH_EXPORT void c3d8_bsr3_up(
     const double *HEPH_RESTRICT b,
     double *HEPH_RESTRICT x,
     double *HEPH_RESTRICT tmp_r,
-    double omega,
+    const double *HEPH_RESTRICT omegas,
     int n_post_smooth,
     int sx, int sy, int sz,
     const double *HEPH_RESTRICT e_coarse
@@ -927,7 +963,7 @@ HEPH_EXPORT void c3d8_bsr3_up(
     {
         prolong_add_omp_body(nx, ny, nz, sx, sy, sz, e_coarse, x, free_mask);
         bsr3_smooth_omp_body(
-            n_nodes, indptr, indices, data, free_mask, d_inv, b, x, tmp_r, omega, n_post_smooth
+            n_nodes, indptr, indices, data, free_mask, d_inv, b, x, tmp_r, omegas, n_post_smooth, 1
         );
     }
 }
@@ -1040,4 +1076,75 @@ HEPH_EXPORT void c3d8_bsr3_diag_inv(
         for (int j = 0; j < 9; ++j) m[j] = blk[j];
         invert_3x3_masked(m, 1, 1, 1);
     }
+}
+
+HEPH_EXPORT double c3d8_bsr3_lmax_est(
+    int n_nodes,
+    const int32_t *HEPH_RESTRICT indptr,
+    const int32_t *HEPH_RESTRICT indices,
+    const double *HEPH_RESTRICT data,
+    const uint8_t *HEPH_RESTRICT free_mask,
+    const double *HEPH_RESTRICT d_inv,
+    double *HEPH_RESTRICT v_buf,
+    double *HEPH_RESTRICT u_buf,
+    double *HEPH_RESTRICT w_buf,
+    int n_iters
+) {
+    int nid;
+    double norm2 = 0.0;
+    #pragma omp parallel for schedule(static) reduction(+:norm2)
+    for (nid = 0; nid < n_nodes; ++nid) {
+        const int db = 3 * nid;
+        for (int c = 0; c < 3; ++c) {
+            const int d = db + c;
+            if (free_mask[d]) {
+                const double sgn = ((nid + c) & 1) ? 1.0 : -1.0;
+                const double v = sgn * (1.0 + 0.03 * ((nid * 7 + c * 3) % 13));
+                v_buf[d] = v;
+                norm2 += v * v;
+            } else {
+                v_buf[d] = 0.0;
+            }
+        }
+    }
+    if (norm2 <= 0.0) return 2.0;
+
+    const double inv_n0 = 1.0 / sqrt(norm2);
+    const int n_dof = 3 * n_nodes;
+    int i;
+    #pragma omp parallel for schedule(static)
+    for (i = 0; i < n_dof; ++i) v_buf[i] *= inv_n0;
+
+    double mu = 2.0;
+    for (int it = 0; it < n_iters; ++it) {
+        double vu = 0.0, uw = 0.0, ww = 0.0;
+        #pragma omp parallel for schedule(static) reduction(+:vu, uw, ww)
+        for (nid = 0; nid < n_nodes; ++nid) {
+            const int db = 3 * nid;
+            double y0, y1, y2;
+            bsr3_row_dot(nid, indptr, indices, data, v_buf, &y0, &y1, &y2);
+            const double u0 = free_mask[db + 0] ? y0 : 0.0;
+            const double u1 = free_mask[db + 1] ? y1 : 0.0;
+            const double u2 = free_mask[db + 2] ? y2 : 0.0;
+            u_buf[db + 0] = u0;
+            u_buf[db + 1] = u1;
+            u_buf[db + 2] = u2;
+            const double *m = d_inv + 9 * nid;
+            const double w0 = free_mask[db + 0] ? (m[0] * u0 + m[1] * u1 + m[2] * u2) : 0.0;
+            const double w1 = free_mask[db + 1] ? (m[3] * u0 + m[4] * u1 + m[5] * u2) : 0.0;
+            const double w2 = free_mask[db + 2] ? (m[6] * u0 + m[7] * u1 + m[8] * u2) : 0.0;
+            w_buf[db + 0] = w0;
+            w_buf[db + 1] = w1;
+            w_buf[db + 2] = w2;
+            vu += v_buf[db + 0] * u0 + v_buf[db + 1] * u1 + v_buf[db + 2] * u2;
+            uw += u0 * w0 + u1 * w1 + u2 * w2;
+            ww += w0 * w0 + w1 * w1 + w2 * w2;
+        }
+        if (vu <= 0.0 || ww <= 0.0) break;
+        mu = uw / vu;
+        const double inv_n = 1.0 / sqrt(ww);
+        #pragma omp parallel for schedule(static)
+        for (i = 0; i < n_dof; ++i) v_buf[i] = w_buf[i] * inv_n;
+    }
+    return mu;
 }

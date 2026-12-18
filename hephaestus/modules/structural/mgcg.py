@@ -209,27 +209,32 @@ def _compile_and_load_lib() -> ctypes.CDLL | None:
     lib.c3d8_level0_down.argtypes = [
         ctypes.c_int, ctypes.c_int, ctypes.c_int,
         _C_DBL_PTR, _C_DBL_PTR, _C_U8_PTR, _C_DBL_PTR,
-        _C_DBL_PTR, _C_DBL_PTR, _C_DBL_PTR, ctypes.c_double, ctypes.c_int,
+        _C_DBL_PTR, _C_DBL_PTR, _C_DBL_PTR, _C_DBL_PTR, ctypes.c_int,
         ctypes.c_int, ctypes.c_int, ctypes.c_int, _C_DBL_PTR, _C_U8_PTR,
     ]
     lib.c3d8_level0_up.argtypes = [
         ctypes.c_int, ctypes.c_int, ctypes.c_int,
         _C_DBL_PTR, _C_DBL_PTR, _C_U8_PTR, _C_DBL_PTR,
-        _C_DBL_PTR, _C_DBL_PTR, _C_DBL_PTR, ctypes.c_double, ctypes.c_int,
+        _C_DBL_PTR, _C_DBL_PTR, _C_DBL_PTR, _C_DBL_PTR, ctypes.c_int,
         ctypes.c_int, ctypes.c_int, ctypes.c_int, _C_DBL_PTR,
     ]
     lib.c3d8_bsr3_down.argtypes = [
         ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
         _C_I32_PTR, _C_I32_PTR, _C_DBL_PTR, _C_U8_PTR, _C_DBL_PTR,
-        _C_DBL_PTR, _C_DBL_PTR, _C_DBL_PTR, ctypes.c_double, ctypes.c_int,
+        _C_DBL_PTR, _C_DBL_PTR, _C_DBL_PTR, _C_DBL_PTR, ctypes.c_int,
         ctypes.c_int, ctypes.c_int, ctypes.c_int, _C_DBL_PTR, _C_U8_PTR,
     ]
     lib.c3d8_bsr3_up.argtypes = [
         ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
         _C_I32_PTR, _C_I32_PTR, _C_DBL_PTR, _C_U8_PTR, _C_DBL_PTR,
-        _C_DBL_PTR, _C_DBL_PTR, _C_DBL_PTR, ctypes.c_double, ctypes.c_int,
+        _C_DBL_PTR, _C_DBL_PTR, _C_DBL_PTR, _C_DBL_PTR, ctypes.c_int,
         ctypes.c_int, ctypes.c_int, ctypes.c_int, _C_DBL_PTR,
     ]
+    lib.c3d8_bsr3_lmax_est.argtypes = [
+        ctypes.c_int, _C_I32_PTR, _C_I32_PTR, _C_DBL_PTR,
+        _C_U8_PTR, _C_DBL_PTR, _C_DBL_PTR, _C_DBL_PTR, _C_DBL_PTR, ctypes.c_int,
+    ]
+    lib.c3d8_bsr3_lmax_est.restype = ctypes.c_double
     lib.c3d8_dot.argtypes = [ctypes.c_int, _C_DBL_PTR, _C_DBL_PTR]
     lib.c3d8_dot.restype = ctypes.c_double
     lib.c3d8_mask_copy_norm2.argtypes = [ctypes.c_int, _C_U8_PTR, _C_DBL_PTR, _C_DBL_PTR]
@@ -297,6 +302,30 @@ class _MGLevel:
     PT: sparse.csr_matrix | None = None      # cached transpose P^T in CSR for prepare()
     ke_wh8: np.ndarray | None = None         # precomputed 8x(3x3) Walsh-Hadamard blocks (72 doubles)
     bc_mask: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, bool] | None = None  # cached with_bcs indices
+    lmax_bound: float = 3.5
+    cheb_omegas: np.ndarray | None = None
+
+
+def _elem_lmax_bound(ke_unit: np.ndarray) -> float:
+    """Exact upper bound on lambda_max(D^{-1} K) from a single element's 3x3 block Jacobi quotient."""
+    diag_blk = np.zeros_like(ke_unit)
+    for a in range(8):
+        sl = slice(3 * a, 3 * a + 3)
+        diag_blk[sl, sl] = ke_unit[sl, sl]
+    chol = np.linalg.cholesky(diag_blk)
+    scaled = np.linalg.solve(chol, np.linalg.solve(chol, ke_unit.T).T)
+    return float(np.linalg.eigvalsh(scaled)[-1])
+
+
+def _cheb_omegas(b: float, ratio: float, deg: int) -> np.ndarray:
+    """Symmetric Chebyshev polynomial smoother inverse roots over [ratio * b, b]."""
+    a = ratio * b
+    omegas = np.empty(deg, dtype=np.float64)
+    for k in range(deg):
+        xi = math.cos((2 * k + 1) * math.pi / (2 * deg))
+        lam = 0.5 * (a + b) + 0.5 * (b - a) * xi
+        omegas[k] = 1.0 / lam
+    return omegas
 
 
 class MGCGSolver:
@@ -304,6 +333,8 @@ class MGCGSolver:
 
     OMEGA = 0.55
     N_SMOOTH = 2
+    CHEB_DEG = 2
+    CHEB_RATIO = 0.08
 
     def __init__(self, grid: VoxelGrid, nu: float, fixed_dofs: np.ndarray):
         self.grid = grid
@@ -386,6 +417,13 @@ class MGCGSolver:
         if self.supported:
             # galerkin setup: child blocks for level 0 -> 1, coarse gather indices, sparse P below that
             l0, l1 = self.levels[0], self.levels[1]
+            self._cheb_deg = max(1, int(os.environ.get("HEPHAESTUS_CHEB_DEG", str(self.CHEB_DEG))))
+            self._cheb_ratio = float(os.environ.get("HEPHAESTUS_CHEB_RATIO", str(self.CHEB_RATIO)))
+            if os.environ.get("HEPHAESTUS_MGCG_JACOBI") == "1":
+                l0.cheb_omegas = np.full(self.N_SMOOTH, self.OMEGA, dtype=np.float64)
+            else:
+                l0.lmax_bound = _elem_lmax_bound(l0.ke_unit)
+                l0.cheb_omegas = _cheb_omegas(l0.lmax_bound, self._cheb_ratio, self._cheb_deg)
             l0.ke_wh8 = np.empty(72, dtype=np.float64)
             self.lib.c3d8_ke_to_wh8(_dptr(l0.ke_unit), _dptr(l0.ke_wh8))
             self._blocks = galerkin.child_blocks(l0.ke_unit, l0.stride_to_next)
@@ -492,6 +530,26 @@ class MGCGSolver:
                 _dptr(lvl.bsr_data),
                 _dptr(lvl.d_inv),
             )
+            if os.environ.get("HEPHAESTUS_MGCG_JACOBI") == "1":
+                lvl.cheb_omegas = np.full(self.N_SMOOTH, self.OMEGA, dtype=np.float64)
+            else:
+                mu = float(
+                    self.lib.c3d8_bsr3_lmax_est(
+                        lvl.grid.n_nodes,
+                        _i32ptr(lvl.bsr_indptr),
+                        _i32ptr(lvl.bsr_indices),
+                        _dptr(lvl.bsr_data),
+                        _u8ptr(lvl.free_mask),
+                        _dptr(lvl.d_inv),
+                        _dptr(lvl.x_buf),
+                        _dptr(lvl.r_buf),
+                        _dptr(lvl.b_buf),
+                        10,
+                    )
+                )
+                b_est = max(2.0, 1.08 * mu)
+                lvl.lmax_bound = b_est
+                lvl.cheb_omegas = _cheb_omegas(b_est, self._cheb_ratio, self._cheb_deg)
             K = (lvl.PT @ K @ lvl.P).tocsr()
 
     def _v_cycle_sparse(self, lvl_idx: int, b: np.ndarray, x: np.ndarray) -> None:
@@ -506,15 +564,17 @@ class MGCGSolver:
         sx, sy, sz = lvl.stride_to_next
         nxt = self.levels[lvl_idx + 1]
 
+        omegas = lvl.cheb_omegas
+        n_smooth = int(omegas.size)
         if os.environ.get("HEPHAESTUS_MGCG_PY_SPARSE") == "1":
             self.lib.c3d8_apply_dinv(
-                g.n_nodes, _dptr(lvl.d_inv), _u8ptr(lvl.free_mask), _dptr(b), _dptr(x), self.OMEGA
+                g.n_nodes, _dptr(lvl.d_inv), _u8ptr(lvl.free_mask), _dptr(b), _dptr(x), float(omegas[0])
             )
             A = lvl.K_bc
-            for _ in range(self.N_SMOOTH - 1):
+            for s in range(1, n_smooth):
                 r = b - A @ x
                 self.lib.c3d8_apply_dinv(
-                    g.n_nodes, _dptr(lvl.d_inv), _u8ptr(lvl.free_mask), _dptr(r), _dptr(lvl.r_buf), self.OMEGA
+                    g.n_nodes, _dptr(lvl.d_inv), _u8ptr(lvl.free_mask), _dptr(r), _dptr(lvl.r_buf), float(omegas[s])
                 )
                 x += lvl.r_buf
 
@@ -529,10 +589,10 @@ class MGCGSolver:
                 _dptr(nxt.x_buf), _dptr(x), _u8ptr(lvl.free_mask),
             )
 
-            for _ in range(self.N_SMOOTH):
+            for s in range(n_smooth - 1, -1, -1):
                 r = b - A @ x
                 self.lib.c3d8_apply_dinv(
-                    g.n_nodes, _dptr(lvl.d_inv), _u8ptr(lvl.free_mask), _dptr(r), _dptr(lvl.r_buf), self.OMEGA
+                    g.n_nodes, _dptr(lvl.d_inv), _u8ptr(lvl.free_mask), _dptr(r), _dptr(lvl.r_buf), float(omegas[s])
                 )
                 x += lvl.r_buf
             return
@@ -545,18 +605,19 @@ class MGCGSolver:
         b_p = _dptr(b)
         x_p = _dptr(x)
         r_p = _dptr(lvl.r_buf)
+        w_p = _dptr(omegas)
 
         self.lib.c3d8_bsr3_down(
             g.n_nodes, g.nx, g.ny, g.nz,
             indptr_p, indices_p, data_p, fmask_p, dinv_p,
-            b_p, x_p, r_p, self.OMEGA, self.N_SMOOTH,
+            b_p, x_p, r_p, w_p, n_smooth,
             sx, sy, sz, _dptr(nxt.b_buf), _u8ptr(nxt.free_mask),
         )
         self._v_cycle_sparse(lvl_idx + 1, nxt.b_buf, nxt.x_buf)
         self.lib.c3d8_bsr3_up(
             g.n_nodes, g.nx, g.ny, g.nz,
             indptr_p, indices_p, data_p, fmask_p, dinv_p,
-            b_p, x_p, r_p, self.OMEGA, self.N_SMOOTH,
+            b_p, x_p, r_p, w_p, n_smooth,
             sx, sy, sz, _dptr(nxt.x_buf),
         )
 
@@ -577,16 +638,18 @@ class MGCGSolver:
         b_p = _dptr(b)
         x_p = _dptr(x)
         r_p = _dptr(lvl.r_buf)
+        w_p = _dptr(lvl.cheb_omegas)
+        n_smooth = int(lvl.cheb_omegas.size)
 
         self.lib.c3d8_level0_down(
             g.nx, g.ny, g.nz, wh8_p, e_p, fmask_p, dinv_p,
-            b_p, x_p, r_p, self.OMEGA, self.N_SMOOTH,
+            b_p, x_p, r_p, w_p, n_smooth,
             sx, sy, sz, _dptr(nxt.b_buf), _u8ptr(nxt.free_mask),
         )
         self._v_cycle(lvl_idx + 1, nxt.b_buf, nxt.x_buf)
         self.lib.c3d8_level0_up(
             g.nx, g.ny, g.nz, wh8_p, e_p, fmask_p, dinv_p,
-            b_p, x_p, r_p, self.OMEGA, self.N_SMOOTH,
+            b_p, x_p, r_p, w_p, n_smooth,
             sx, sy, sz, _dptr(nxt.x_buf),
         )
 
