@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import asdict
 import os
+import sys
 from pathlib import Path
 from typing import Sequence
 
@@ -429,7 +430,48 @@ def _print_c2f_card(c2f: CoarseToFineReport, spec_name: str) -> None:
     )
 
 
+def _cmd_profile(args: argparse.Namespace) -> int:
+    if args.clear:
+        gone = api.clear_profile()
+        print("cpu profile removed, back to default threading" if gone else "no cpu profile to remove")
+        return 0
+    if args.show or args.pct is None:
+        prof = api.show_profile()
+        if prof is None:
+            print("no cpu profile yet. opt in with: heph profile auto   (or: heph profile 70)")
+            return 0 if args.show else 1
+        if args.json:
+            emit_json(prof)
+            return 0
+    else:
+        mode = str(args.pct).strip().lower().rstrip("%")
+        pct = None if mode == "auto" else float(mode)
+        if not args.json:
+            print("profiling cpu (timing one solve at a few thread counts, a few seconds)...", file=sys.stderr)
+        prof = api.profile_cpu(pct)
+        if args.json:
+            emit_json(prof)
+            return 0
+    timings = "  ".join(f"{t}t={s:.2f}s" for t, s in prof["solve_s_by_threads"].items())
+    print_card(
+        tag="DONE",
+        title="cpu profile",
+        tldr=f"{prof['total_threads']} of {prof['logical_cpus']} threads ({prof['cpu_pct']:g}%), max {prof['per_job_max']} per part",
+        fields=[
+            ("timings", timings),
+            ("applies to", "heph run (no --threads) and heph batch (no --max-total-threads/--threads-per-worker)"),
+            ("file", prof["path"]),
+        ],
+    )
+    return 0
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
+    if args.threads is None:
+        prof_t = api.profile_run_threads()
+        if prof_t is not None:
+            args.threads = prof_t
+            print(f"[profile] using {prof_t} threads from cpu profile (override with --threads)", file=sys.stderr)
     if args.threads is not None:
         if args.threads < 1:
             raise ValueError(f"--threads must be >= 1, got {args.threads}")
@@ -675,7 +717,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bat.add_argument("specs", nargs="+", help="list of TOML spec paths")
     p_bat.add_argument("--workers", type=int, default=2, help="number of concurrent worker processes (default: 2)")
     p_bat.add_argument("--threads-per-worker", type=int, default=None, help="fixed OMP threads per worker (default: weighted longest-first split up to --max-total-threads)")
-    p_bat.add_argument("--max-total-threads", type=int, default=14, help="total CPU thread cap across batch workers when --threads-per-worker is omitted (default: 14)")
+    p_bat.add_argument("--max-total-threads", type=int, default=None, help="total CPU thread cap across batch workers when --threads-per-worker is omitted (default: cpu profile if set, else 14)")
     p_bat.add_argument("--coarse-to-fine", action="store_true", help="run coarse-to-fine on each part")
     p_bat.add_argument("--polish-iters", type=int, default=15, help="fine polish iters when --coarse-to-fine is set")
     p_bat.add_argument("--coarse-iters", type=int, default=None, help="coarse-stage max iters per stage when --coarse-to-fine is set (default: spec setting)")
@@ -686,6 +728,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_bat.add_argument("--resume", action="store_true", help="skip parts whose watertight STL and cached run JSON already exist")
     p_bat.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     p_bat.set_defaults(func=_cmd_batch)
+
+    p_prof = sub.add_parser("profile", help="opt-in: measure this CPU and set how many threads heph may use")
+    p_prof.add_argument("pct", nargs="?", help="'auto' (80%% of threads) or a percentage like 70")
+    p_prof.add_argument("--show", action="store_true", help="print the saved profile")
+    p_prof.add_argument("--clear", action="store_true", help="delete the profile (back to default threading)")
+    p_prof.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    p_prof.set_defaults(func=_cmd_profile)
 
     p_swp = sub.add_parser("sweep", help="parallel Pareto trade study across materials & volume fractions")
     p_swp.add_argument("spec", help="base TOML spec path")

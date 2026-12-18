@@ -9,8 +9,11 @@ import json
 from pathlib import Path
 import platform
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 from typing import Any
 
@@ -20,6 +23,7 @@ import scipy
 import skimage
 
 from hephaestus import __version__
+from hephaestus import cpu_profile
 from hephaestus.core.grid import VoxelGrid
 from hephaestus.core.spec import SpecError, load_spec
 from hephaestus.core.stl import audit_stl_file, export_watertight_stl
@@ -392,6 +396,30 @@ def validate_spec(spec_path: str | Path) -> dict[str, Any]:
     return {"spec": spec.name, "physics": spec.physics, "gate": asdict(report)}
 
 
+def profile_cpu(pct: float | None = None) -> dict[str, Any]:
+    """time MGCG at a few thread counts and save the opt-in thread budget. pct None = auto (80%)."""
+    return cpu_profile.make_profile(pct)
+
+
+def show_profile() -> dict[str, Any] | None:
+    prof = cpu_profile.load_profile()
+    if prof is not None:
+        prof["path"] = str(cpu_profile.profile_path())
+    return prof
+
+
+def clear_profile() -> bool:
+    return cpu_profile.clear_profile()
+
+
+def profile_run_threads() -> int | None:
+    """threads a single `run` gets from the profile, None = no profile, leave OMP alone."""
+    prof = cpu_profile.load_profile()
+    if prof is None:
+        return None
+    return max(1, min(int(prof["total_threads"]), int(prof["per_job_max"])))
+
+
 def run_spec(
     spec_path: str | Path,
     skip_gate: bool = False,
@@ -546,7 +574,7 @@ def run_batch(
     spec_paths: list[str | Path],
     workers: int = 2,
     threads_per_worker: int | None = None,
-    max_total_threads: int = 14,
+    max_total_threads: int | None = None,
     coarse_to_fine: bool = False,
     polish_iters: int = 15,
     coarse_iters: int | None = None,
@@ -561,6 +589,11 @@ def run_batch(
         raise ValueError("spec_paths cannot be empty")
     if workers < 1:
         raise ValueError(f"workers must be >= 1, got {workers}")
+    # profile only kicks in when you didn't pin threads yourself. no profile = old fixed 14.
+    prof = cpu_profile.load_profile() if (max_total_threads is None and threads_per_worker is None) else None
+    if max_total_threads is None:
+        max_total_threads = int(prof["total_threads"]) if prof is not None else 14
+    per_job_cap = int(prof["per_job_max"]) if prof is not None else None
     if max_total_threads < 1:
         raise ValueError(f"max_total_threads must be >= 1, got {max_total_threads}")
     if coarse_iters is not None and coarse_iters < 1:
@@ -612,15 +645,51 @@ def run_batch(
     elif threads_per_worker is None:
         if n_workers == len(pending_indices) and max_total_threads >= n_workers:
             ordered_threads = _allocate_weighted_threads([works[i] for i in pending_indices], int(max_total_threads))
+            if per_job_cap is not None:
+                ordered_threads = [min(t, per_job_cap) for t in ordered_threads]
         else:
             tpw_slot = max(1, int(max_total_threads) // n_workers)
+            if per_job_cap is not None:
+                tpw_slot = min(tpw_slot, per_job_cap)
             ordered_threads = [tpw_slot] * len(pending_indices)
     else:
         tpw_fixed = max(1, int(threads_per_worker))
         ordered_threads = [tpw_fixed] * len(pending_indices)
 
+    # rebalance (profile only): every running worker reads its thread count from a file each iteration.
+    # when one finishes, the budget gets re-split over whoever is still going. math per part unchanged.
+    rebalance = per_job_cap is not None
+    lock = threading.Lock()
+    running: dict[int, Path] = {}
+    peak_threads: dict[int, int] = {}
+    thr_dir = Path(tempfile.mkdtemp(prefix="heph_threads_")) if rebalance else None
+
+    def _write_threads(path: Path, n: int) -> None:
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(str(int(n)), encoding="utf-8")
+        os.replace(tmp, path)
+
+    def _rebalance_locked(default_threads: int) -> None:
+        ids = sorted(running)
+        if not ids:
+            return
+        alloc = _allocate_weighted_threads([works[i] for i in ids], int(max_total_threads))
+        for i, n in zip(ids, alloc):
+            n = min(n, per_job_cap) if per_job_cap is not None else n
+            _write_threads(running[i], n)
+            peak_threads[i] = max(peak_threads.get(i, default_threads), n)
+
     def _run_one(item: tuple[int, int, str | Path, int]) -> tuple[int, dict[str, Any]]:
         launch_pos, orig_idx, sp, worker_threads = item
+        thr_file = None
+        if rebalance:
+            thr_file = thr_dir / f"w{orig_idx}.txt"
+            _write_threads(thr_file, worker_threads)
+            with lock:
+                running[orig_idx] = thr_file
+                if launch_pos >= n_workers:  # first wave already got its split upfront
+                    _rebalance_locked(worker_threads)
+                worker_threads = int(thr_file.read_text(encoding="utf-8"))
         use_gpu = launch_pos < gpu_workers
         cmd = [sys.executable, "-m", "hephaestus", "run", str(sp), "--threads", str(worker_threads), "--json"]
         if skip_gate:
@@ -640,9 +709,18 @@ def run_batch(
         env["OMP_NUM_THREADS"] = str(worker_threads)
         env["MKL_NUM_THREADS"] = str(worker_threads)
         env["OPENBLAS_NUM_THREADS"] = str(worker_threads)
+        if thr_file is not None:
+            env["HEPHAESTUS_THREADS_FILE"] = str(thr_file)
+        cmd[cmd.index("--threads") + 1] = str(worker_threads)
 
         t0 = time.perf_counter()
-        proc = subprocess.run(cmd, capture_output=True, text=True, env=env, check=False)
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, env=env, check=False)
+        finally:
+            if rebalance:
+                with lock:
+                    running.pop(orig_idx, None)
+                    _rebalance_locked(worker_threads)
         dt = time.perf_counter() - t0
         if proc.returncode != 0:
             tail = (proc.stdout + "\n" + proc.stderr)[-1200:]
@@ -657,6 +735,7 @@ def run_batch(
             "spec_path": str(sp),
             "provider": "cuda" if use_gpu else "cpu",
             "threads": worker_threads,
+            "threads_peak": peak_threads.get(orig_idx, worker_threads),
             "est_work": round(works[orig_idx], 1),
             "wall_time_s": round(dt, 3),
             "resumed": False,
@@ -673,6 +752,8 @@ def run_batch(
             for orig_idx, item_res in pool.map(_run_one, scheduled):
                 by_orig[orig_idx] = item_res
     total_wall = time.perf_counter() - t_all
+    if thr_dir is not None:
+        shutil.rmtree(thr_dir, ignore_errors=True)
 
     results = [by_orig[i] for i in range(len(spec_paths))]
     sum_worker = sum(r["wall_time_s"] for r in results)
@@ -688,6 +769,8 @@ def run_batch(
         "workers": n_workers,
         "threads_per_worker": tpw_summary,
         "max_total_threads": int(max_total_threads),
+        "cpu_profile": None if prof is None else str(cpu_profile.profile_path()),
+        "rebalanced": rebalance,
         "launch_order": [str(spec_paths[i]) for i in launch_indices],
         "gpu_workers": gpu_workers,
         "resumed_count": sum(1 for r in results if r.get("resumed")),

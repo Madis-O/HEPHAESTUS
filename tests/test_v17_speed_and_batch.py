@@ -187,7 +187,7 @@ class V17SpeedAndBatchTests(unittest.TestCase):
 
         parser = build_parser()
         args_def = parser.parse_args(["batch", "a.toml", "b.toml"])
-        self.assertEqual(args_def.max_total_threads, 14)
+        self.assertIsNone(args_def.max_total_threads)  # None = cpu profile if set, else api falls back to 14
         self.assertIsNone(args_def.coarse_iters)
 
         args_bat = parser.parse_args(
