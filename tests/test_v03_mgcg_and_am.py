@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import os
 import unittest
 
 import numpy as np
@@ -147,6 +148,81 @@ class V03MgcgAndAmTests(unittest.TestCase):
             fv = np.zeros(n_f)
             fv[fix_f] = 1.0
             self.assertTrue(np.array_equal(cf_new, np.flatnonzero((P.T @ fv) > 0.0)))
+
+    def test_mgcg_f32_vcycle_and_chebyshev_match_fp64_high_contrast(self) -> None:
+        grid = VoxelGrid(12, 6, 4, dx=4.0)
+        fixed = fixed_dofs_for_face(grid, "x_min")
+        f = build_load_vector(
+            grid, [LoadCase(name="tip", face="x_max", region="full_face", force_n=(0.0, -1000.0, 250.0))]
+        )
+        cx = grid.elem_centers[:, 0]
+        cy = grid.elem_centers[:, 1]
+        void_cutout = (cx >= 16.0) & (cx <= 36.0) & (cy >= 12.0)
+        E0 = 68900.0
+        E_elem = np.where(void_cutout, 1e-9 * E0, E0)
+
+        r_dir = FEASolver(grid, 0.33).solve(E_elem, f, fixed, solver="direct")
+        mg = MGCGSolver(grid, 0.33, fixed)
+        self.assertTrue(mg.supported)
+        mg.prepare(E_elem)
+
+        out_f32 = mg.solve_one(f, rtol=1e-7)
+        self.assertIsNotNone(out_f32)
+        u_f32, _, _ = out_f32
+
+        prev = os.environ.get("HEPHAESTUS_MGCG_FP64_VCYCLE")
+        os.environ["HEPHAESTUS_MGCG_FP64_VCYCLE"] = "1"
+        try:
+            out_f64 = mg.solve_one(f, rtol=1e-7)
+        finally:
+            if prev is None:
+                os.environ.pop("HEPHAESTUS_MGCG_FP64_VCYCLE", None)
+            else:
+                os.environ["HEPHAESTUS_MGCG_FP64_VCYCLE"] = prev
+        self.assertIsNotNone(out_f64)
+        u_f64, _, _ = out_f64
+
+        c_dir = float(np.dot(f, r_dir.u))
+        c_f32 = float(np.dot(f, u_f32))
+        c_f64 = float(np.dot(f, u_f64))
+        self.assertLess(abs(c_f32 - c_dir) / abs(c_dir), 1e-6)
+        self.assertLess(abs(c_f32 - c_f64) / abs(c_f64), 1e-6)
+        self.assertLess(float(np.linalg.norm(u_f32 - u_f64) / np.linalg.norm(u_f64)), 1e-6)
+
+    def test_mgcg_solve_batch_matches_solve_one(self) -> None:
+        grid = VoxelGrid(12, 6, 4, dx=4.0)
+        fixed = fixed_dofs_for_face(grid, "x_min")
+        ijk = grid.elem_ijk
+        solid = (ijk[:, 0] == 0) | (ijk[:, 0] == 11) | (ijk[:, 1] == 0) | (ijk[:, 1] == 5)
+        E_elem = np.where(solid, 68900.0, 1e-9 * 68900.0)
+
+        f0 = build_load_vector(grid, [LoadCase(name="l0", face="x_max", region="full_face", force_n=(0.0, -1000.0, 0.0))])
+        f1 = build_load_vector(grid, [LoadCase(name="l1", face="x_max", region="full_face", force_n=(500.0, 0.0, 200.0))])
+        f2 = build_load_vector(grid, [LoadCase(name="l2", face="x_max", region="full_face", force_n=(0.0, -50.0, -400.0))])
+        f3 = build_load_vector(grid, [LoadCase(name="l3", face="x_max", region="full_face", force_n=(250.0, -250.0, 150.0))])
+        loads = [f0, f1, f2, f3]
+
+        mg = MGCGSolver(grid, 0.33, fixed)
+        self.assertTrue(mg.supported)
+        mg.prepare(E_elem)
+
+        ref_exact = mg.solve_one(f2, rtol=1e-7)
+        self.assertIsNotNone(ref_exact)
+        u0_list = [None, None, ref_exact[0].copy(), None]
+
+        single_out = [mg.solve_one(fk, u0=u0, rtol=1e-6) for fk, u0 in zip(loads, u0_list)]
+        for s in single_out:
+            self.assertIsNotNone(s)
+
+        batch_out = mg.solve_batch(loads, u0_list=u0_list, rtol=1e-6)
+        self.assertIsNotNone(batch_out)
+        self.assertEqual(batch_out[2][1], 0)
+
+        for fk, (u_s, _, _), (u_b, _, _) in zip(loads, single_out, batch_out):
+            c_s = float(np.dot(fk, u_s))
+            c_b = float(np.dot(fk, u_b))
+            self.assertLess(abs(c_b - c_s) / abs(c_s), 1e-6)
+            self.assertLess(float(np.linalg.norm(u_b - u_s) / np.linalg.norm(u_s)), 1e-6)
 
 
 if __name__ == "__main__":
