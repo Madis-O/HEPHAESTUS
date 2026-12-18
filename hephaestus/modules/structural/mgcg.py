@@ -15,7 +15,6 @@ import time
 
 import numpy as np
 from scipy import sparse
-from scipy.ndimage import maximum_filter
 from scipy.sparse import linalg as spla
 
 from hephaestus.core.grid import VoxelGrid
@@ -328,10 +327,17 @@ class MGCGSolver:
             fmask[cur_fixed] = 0
             fdofs = np.flatnonzero(fmask)
 
-            sx = 2 if (cur.nx >= 4 and cur.nx % 2 == 0) else 1
-            sy = 2 if (cur.ny >= 4 and cur.ny % 2 == 0) else 1
-            sz = 2 if (cur.nz >= 4 and cur.nz % 2 == 0) else 1
-            can_coarsen = (sx > 1 or sy > 1 or sz > 1) and cur.n_dof > 600
+            if len(self.levels) == 0:
+                sx = 2 if (cur.nx >= 4 and cur.nx % 2 == 0) else 1
+                sy = 2 if (cur.ny >= 4 and cur.ny % 2 == 0) else 1
+                sz = 2 if (cur.nz >= 4 and cur.nz % 2 == 0) else 1
+                dof_cutoff = 600
+            else:
+                sx = 2 if cur.nx >= 6 else 1
+                sy = 2 if cur.ny >= 6 else 1
+                sz = 2 if cur.nz >= 6 else 1
+                dof_cutoff = 6500
+            can_coarsen = (sx > 1 or sy > 1 or sz > 1) and cur.n_dof > dof_cutoff
 
             if not can_coarsen:
                 self.levels.append(
@@ -362,15 +368,19 @@ class MGCGSolver:
                     r_buf=np.zeros(cur.n_dof, dtype=np.float64),
                 )
             )
+            fine_dims = (cur.nx, cur.ny, cur.nz)
+            nx_next = (cur.nx + 1) // 2 if sx == 2 else cur.nx
+            ny_next = (cur.ny + 1) // 2 if sy == 2 else cur.ny
+            nz_next = (cur.nz + 1) // 2 if sz == 2 else cur.nz
             cur = VoxelGrid(
-                cur.nx // sx,
-                cur.ny // sy,
-                cur.nz // sz,
+                nx_next,
+                ny_next,
+                nz_next,
                 dx=cur.dx * sx,
                 dy=cur.dy * sy,
                 dz=cur.dz * sz,
             )
-            cur_fixed = self._coarsen_fixed(fmask, (cur.nx * sx, cur.ny * sy, cur.nz * sz), (sx, sy, sz))
+            cur_fixed = self._coarsen_fixed(fmask, fine_dims, (sx, sy, sz))
 
         self.supported = len(self.levels) >= 2
         if self.supported:
@@ -398,15 +408,21 @@ class MGCGSolver:
 
     @staticmethod
     def _coarsen_fixed(fine_free: np.ndarray, fine_dims: tuple[int, int, int], stride: tuple[int, int, int]) -> np.ndarray:
-        """clamp a coarse node (per dof) if any fine node it covers is clamped. any clamp works now, bolt rings
-        included, and a thin ring can't vanish on the coarse levels and leave the coarse LU singular."""
+        """clamp a coarse node (per dof) if any fine node in its P^T support is clamped (even or odd grids)."""
         nx, ny, nz = fine_dims
         sx, sy, sz = stride
+        px = galerkin._p1d(nx, sx).T
+        py = galerkin._p1d(ny, sy).T
+        pz = galerkin._p1d(nz, sz).T
+        fnnx, fnny, fnnz = nx + 1, ny + 1, nz + 1
+        cnnx, cnny, cnnz = px.shape[0], py.shape[0], pz.shape[0]
         out = []
         for c in range(3):
-            fixed_3d = np.reshape(fine_free[c::3] == 0, (nx + 1, ny + 1, nz + 1), order="F")
-            grown = maximum_filter(fixed_3d, size=(2 * sx - 1, 2 * sy - 1, 2 * sz - 1), mode="constant")
-            coarse = grown[::sx, ::sy, ::sz].reshape(-1, order="F")
+            f3 = np.ascontiguousarray(np.reshape((fine_free[c::3] == 0).astype(np.float64), (fnnx, fnny, fnnz), order="F"))
+            tx = (px @ f3.reshape(fnnx, -1)).reshape(cnnx, fnny, fnnz)
+            ty = (py @ np.ascontiguousarray(tx.transpose(1, 0, 2)).reshape(fnny, -1)).reshape(cnny, cnnx, fnnz)
+            tz = (pz @ np.ascontiguousarray(ty.transpose(2, 1, 0)).reshape(fnnz, -1)).reshape(cnnz, cnnx, cnny)
+            coarse = (tz.transpose(1, 2, 0) > 0.0).reshape(-1, order="F")
             out.append(3 * np.flatnonzero(coarse) + c)
         return np.sort(np.concatenate(out))
 

@@ -74,16 +74,19 @@ def level1_matrix(
 
 
 def _p1d(n_fine: int, s: int) -> sparse.csr_matrix:
-    """1D node prolongation, stride 1 = identity, stride 2 = even copies, odd halves (same as c3d8_prolong_add)"""
+    """1D node prolongation, stride 1 = identity, stride 2 = ceil(n/2) supporting both even and odd grids."""
     if s == 1:
         return sparse.identity(n_fine + 1, format="csr")
+    n_coarse = (n_fine + 1) // 2
     rows, cols, vals = [], [], []
     for i in range(n_fine + 1):
         if i % 2 == 0:
             rows.append(i); cols.append(i // 2); vals.append(1.0)
+        elif i == n_fine:
+            rows.append(i); cols.append(n_coarse); vals.append(1.0)
         else:
             rows += [i, i]; cols += [i // 2, i // 2 + 1]; vals += [0.5, 0.5]
-    return sparse.csr_matrix((vals, (rows, cols)), shape=(n_fine + 1, n_fine // 2 + 1))
+    return sparse.csr_matrix((vals, (rows, cols)), shape=(n_fine + 1, n_coarse + 1))
 
 
 def prolongation(fine_dims: tuple[int, int, int], stride: tuple[int, int, int]) -> sparse.csr_matrix:

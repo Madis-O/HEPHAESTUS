@@ -448,6 +448,57 @@ HEPH_EXPORT void c3d8_block_jacobi_smooth(
     }
 }
 
+static inline int restrict_axis_1d(
+    int c, int fn, int cn, int s, int f_idx[3], double w[3]
+) {
+    if (s == 1) {
+        f_idx[0] = c;
+        w[0] = 1.0;
+        return 1;
+    }
+    if ((fn & 1) && (c == cn)) {
+        f_idx[0] = fn;
+        w[0] = 1.0;
+        return 1;
+    }
+    const int fc = 2 * c;
+    int cnt = 0;
+    if (fc - 1 >= 0) {
+        f_idx[cnt] = fc - 1;
+        w[cnt] = 0.5;
+        ++cnt;
+    }
+    f_idx[cnt] = fc;
+    w[cnt] = 1.0;
+    ++cnt;
+    if (fc + 1 < fn) {
+        f_idx[cnt] = fc + 1;
+        w[cnt] = 0.5;
+        ++cnt;
+    }
+    return cnt;
+}
+
+static inline int prolong_axis_1d(
+    int f, int fn, int s, int c_idx[2], double w[2]
+) {
+    if (s == 1) {
+        c_idx[0] = f;
+        w[0] = 1.0;
+        return 1;
+    }
+    if ((f & 1) && (f < fn)) {
+        c_idx[0] = f >> 1;
+        c_idx[1] = c_idx[0] + 1;
+        w[0] = 0.5;
+        w[1] = 0.5;
+        return 2;
+    }
+    c_idx[0] = (f + 1) >> 1;
+    w[0] = 1.0;
+    return 1;
+}
+
 static inline void restrict_omp_body(
     int fnx, int fny, int fnz,
     int sx, int sy, int sz,
@@ -455,15 +506,11 @@ static inline void restrict_omp_body(
     double *HEPH_RESTRICT r_coarse,
     const uint8_t *HEPH_RESTRICT coarse_free_mask
 ) {
-    const int cnx = fnx / sx;
-    const int cny = fny / sy;
-    const int cnz = fnz / sz;
+    const int cnx = (sx == 2) ? ((fnx + 1) / 2) : fnx;
+    const int cny = (sy == 2) ? ((fny + 1) / 2) : fny;
+    const int cnz = (sz == 2) ? ((fnz + 1) / 2) : fnz;
     const int fnnx = fnx + 1, fnny = fny + 1;
     const int cnnx = cnx + 1, cnny = cny + 1, cnnz = cnz + 1;
-
-    const int ox_lo = -(sx - 1), ox_hi = (sx - 1);
-    const int oy_lo = -(sy - 1), oy_hi = (sy - 1);
-    const int oz_lo = -(sz - 1), oz_hi = (sz - 1);
     const int n_pairs = cnnz * cnny;
 
     int p_idx;
@@ -471,24 +518,26 @@ static inline void restrict_omp_body(
     for (p_idx = 0; p_idx < n_pairs; ++p_idx) {
         const int cz = p_idx / cnny;
         const int cy = p_idx % cnny;
+        int fz_i[3], fy_i[3];
+        double wz_v[3], wy_v[3];
+        const int nz_cnt = restrict_axis_1d(cz, fnz, cnz, sz, fz_i, wz_v);
+        const int ny_cnt = restrict_axis_1d(cy, fny, cny, sy, fy_i, wy_v);
+
         for (int cx = 0; cx < cnnx; ++cx) {
+            int fx_i[3];
+            double wx_v[3];
+            const int nx_cnt = restrict_axis_1d(cx, fnx, cnx, sx, fx_i, wx_v);
             const int cb = 3 * node_idx(cx, cy, cz, cnnx, cnny);
             double s0 = 0.0, s1 = 0.0, s2 = 0.0;
 
-            for (int oz = oz_lo; oz <= oz_hi; ++oz) {
-                const int fz = cz * sz + oz;
-                if (fz < 0 || fz > fnz) continue;
-                const double wz = (oz == 0) ? 1.0 : 0.5;
-                for (int oy = oy_lo; oy <= oy_hi; ++oy) {
-                    const int fy = cy * sy + oy;
-                    if (fy < 0 || fy > fny) continue;
-                    const double wy = (oy == 0) ? 1.0 : 0.5;
-                    const double wyz = wy * wz;
-                    for (int ox = ox_lo; ox <= ox_hi; ++ox) {
-                        const int fx = cx * sx + ox;
-                        if (fx < 0 || fx > fnx) continue;
-                        const double w = ((ox == 0) ? 1.0 : 0.5) * wyz;
-                        const int fb = 3 * node_idx(fx, fy, fz, fnnx, fnny);
+            for (int kz = 0; kz < nz_cnt; ++kz) {
+                const int fz = fz_i[kz];
+                for (int ky = 0; ky < ny_cnt; ++ky) {
+                    const int fy = fy_i[ky];
+                    const double wyz = wy_v[ky] * wz_v[kz];
+                    for (int kx = 0; kx < nx_cnt; ++kx) {
+                        const double w = wx_v[kx] * wyz;
+                        const int fb = 3 * node_idx(fx_i[kx], fy, fz, fnnx, fnny);
                         s0 += w * r_fine[fb + 0];
                         s1 += w * r_fine[fb + 1];
                         s2 += w * r_fine[fb + 2];
@@ -522,8 +571,8 @@ static inline void prolong_add_omp_body(
     double *HEPH_RESTRICT x_fine,
     const uint8_t *HEPH_RESTRICT fine_free_mask
 ) {
-    const int cnx = fnx / sx;
-    const int cny = fny / sy;
+    const int cnx = (sx == 2) ? ((fnx + 1) / 2) : fnx;
+    const int cny = (sy == 2) ? ((fny + 1) / 2) : fny;
     const int fnnx = fnx + 1, fnny = fny + 1, fnnz = fnz + 1;
     const int cnnx = cnx + 1, cnny = cny + 1;
     const int n_pairs = fnnz * fnny;
@@ -535,24 +584,13 @@ static inline void prolong_add_omp_body(
         const int fy = p_idx % fnny;
         int cz_i[2], cy_i[2];
         double wz_v[2], wy_v[2];
-        int nz_cnt = (sz == 2 && (fz & 1)) ? 2 : 1;
-        int ny_cnt = (sy == 2 && (fy & 1)) ? 2 : 1;
-
-        if (sz == 1) { cz_i[0] = fz; wz_v[0] = 1.0; }
-        else if (fz & 1) { cz_i[0] = fz >> 1; cz_i[1] = cz_i[0] + 1; wz_v[0] = 0.5; wz_v[1] = 0.5; }
-        else { cz_i[0] = fz >> 1; wz_v[0] = 1.0; }
-
-        if (sy == 1) { cy_i[0] = fy; wy_v[0] = 1.0; }
-        else if (fy & 1) { cy_i[0] = fy >> 1; cy_i[1] = cy_i[0] + 1; wy_v[0] = 0.5; wy_v[1] = 0.5; }
-        else { cy_i[0] = fy >> 1; wy_v[0] = 1.0; }
+        const int nz_cnt = prolong_axis_1d(fz, fnz, sz, cz_i, wz_v);
+        const int ny_cnt = prolong_axis_1d(fy, fny, sy, cy_i, wy_v);
 
         for (int fx = 0; fx < fnnx; ++fx) {
             int cx_i[2];
             double wx_v[2];
-            int nx_cnt = (sx == 2 && (fx & 1)) ? 2 : 1;
-            if (sx == 1) { cx_i[0] = fx; wx_v[0] = 1.0; }
-            else if (fx & 1) { cx_i[0] = fx >> 1; cx_i[1] = cx_i[0] + 1; wx_v[0] = 0.5; wx_v[1] = 0.5; }
-            else { cx_i[0] = fx >> 1; wx_v[0] = 1.0; }
+            const int nx_cnt = prolong_axis_1d(fx, fnx, sx, cx_i, wx_v);
 
             double a0 = 0.0, a1 = 0.0, a2 = 0.0;
             for (int kz = 0; kz < nz_cnt; ++kz) {
