@@ -115,6 +115,39 @@ class V03MgcgAndAmTests(unittest.TestCase):
                 rel = float(np.linalg.norm(ye_wh - ye_ref) / np.linalg.norm(ye_ref))
                 self.assertLessEqual(rel, 1e-14, msg=f"WH8 mismatch on dims={dims}: rel={rel:.3e}")
 
+    def test_odd_grid_prolong_restrict_exact_transpose(self) -> None:
+        from hephaestus.modules.structural import galerkin
+        from hephaestus.modules.structural.mgcg import MGCGSolver, _compile_and_load_lib, _dptr, _u8ptr
+
+        lib = _compile_and_load_lib()
+        self.assertIsNotNone(lib)
+        rng = np.random.default_rng(123)
+        for dims in ((7, 5, 3), (9, 6, 5)):
+            fnx, fny, fnz = dims
+            cnx, cny, cnz = (fnx + 1) // 2, (fny + 1) // 2, (fnz + 1) // 2
+            P = galerkin.prolongation(dims, (2, 2, 2))
+            n_f = 3 * (fnx + 1) * (fny + 1) * (fnz + 1)
+            n_c = 3 * (cnx + 1) * (cny + 1) * (cnz + 1)
+            self.assertEqual(P.shape, (n_f, n_c))
+
+            xc = rng.standard_normal(n_c)
+            xf_c = np.zeros(n_f, dtype=np.float64)
+            lib.c3d8_prolong_add(fnx, fny, fnz, 2, 2, 2, _dptr(xc), _dptr(xf_c), _u8ptr(np.ones(n_f, np.uint8)))
+            self.assertLess(float(np.max(np.abs(xf_c - P @ xc))), 1e-14)
+
+            rf = rng.standard_normal(n_f)
+            rc_c = np.zeros(n_c, dtype=np.float64)
+            lib.c3d8_restrict(fnx, fny, fnz, 2, 2, 2, _dptr(rf), _dptr(rc_c), _u8ptr(np.ones(n_c, np.uint8)))
+            self.assertLess(float(np.max(np.abs(rc_c - P.T @ rf))), 1e-14)
+
+            fix_f = rng.choice(n_f, size=25, replace=False)
+            fmask = np.ones(n_f, dtype=np.uint8)
+            fmask[fix_f] = 0
+            cf_new = MGCGSolver._coarsen_fixed(fmask, dims, (2, 2, 2))
+            fv = np.zeros(n_f)
+            fv[fix_f] = 1.0
+            self.assertTrue(np.array_equal(cf_new, np.flatnonzero((P.T @ fv) > 0.0)))
+
 
 if __name__ == "__main__":
     unittest.main()
