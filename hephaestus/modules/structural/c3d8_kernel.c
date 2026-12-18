@@ -30,6 +30,15 @@ HEPH_EXPORT int c3d8_has_openmp(void) {
 #endif
 }
 
+/* batch rebalance hook: change OMP thread count mid-run (next parallel region picks it up) */
+HEPH_EXPORT void c3d8_set_threads(int n) {
+#ifdef _OPENMP
+    if (n > 0) omp_set_num_threads(n);
+#else
+    (void)n;
+#endif
+}
+
 static inline int node_idx(int ix, int iy, int iz, int nnx, int nny) {
     return ix + nnx * (iy + nny * iz);
 }

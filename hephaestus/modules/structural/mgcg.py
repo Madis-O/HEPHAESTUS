@@ -328,9 +328,31 @@ def _compile_and_load_lib() -> ctypes.CDLL | None:
     lib.c3d8_batch_f32_to_f64_scaled.argtypes = [
         ctypes.c_int, ctypes.c_int, _C_DBL_PTR, _C_FLT_PTR, _C_DBL_PTR, _C_U8_PTR,
     ]
+    if hasattr(lib, "c3d8_set_threads"):
+        lib.c3d8_set_threads.argtypes = [ctypes.c_int]
+        lib.c3d8_set_threads.restype = None
 
     _LIB_CACHE = lib
     return lib
+
+
+# batch rebalance: parent writes a thread count into this file, we pick it up once per prepare().
+# no env var set = nothing happens, old behaviour.
+_THREADS_FILE_LAST = 0
+
+
+def _poll_threads_file(lib: ctypes.CDLL) -> None:
+    global _THREADS_FILE_LAST
+    path = os.environ.get("HEPHAESTUS_THREADS_FILE")
+    if not path or not hasattr(lib, "c3d8_set_threads"):
+        return
+    try:
+        n = int(Path(path).read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return  # file mid-write or gone, try again next iteration
+    if n >= 1 and n != _THREADS_FILE_LAST:
+        lib.c3d8_set_threads(n)
+        _THREADS_FILE_LAST = n
 
 
 def _dptr(arr: np.ndarray):
@@ -570,6 +592,7 @@ class MGCGSolver:
 
     def prepare(self, E_elem: np.ndarray) -> None:
         """level 0: invert 3x3 smoother blocks in C. levels 1+: galerkin P^T K P, block jacobi, coarse LU."""
+        _poll_threads_file(self.lib)
         e0 = np.ascontiguousarray(E_elem, dtype=np.float64)
         l0 = self.levels[0]
         g0 = l0.grid
