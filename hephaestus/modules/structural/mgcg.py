@@ -22,6 +22,7 @@ from hephaestus.modules.structural import galerkin
 from hephaestus.modules.structural.element import stiffness_matrix_unit
 
 _C_DBL_PTR = ctypes.POINTER(ctypes.c_double)
+_C_FLT_PTR = ctypes.POINTER(ctypes.c_float)
 _C_U8_PTR = ctypes.POINTER(ctypes.c_uint8)
 _C_I32_PTR = ctypes.POINTER(ctypes.c_int32)
 
@@ -248,6 +249,35 @@ def _compile_and_load_lib() -> ctypes.CDLL | None:
     lib.c3d8_pcg_xpby.argtypes = [ctypes.c_int, ctypes.c_double, _C_DBL_PTR, _C_DBL_PTR]
     lib.c3d8_ke_to_wh8.argtypes = [_C_DBL_PTR, _C_DBL_PTR]
     lib.c3d8_ke_wh8_apply.argtypes = [_C_DBL_PTR, ctypes.c_double, _C_DBL_PTR, _C_DBL_PTR]
+    lib.c3d8_level0_down_f32.argtypes = [
+        ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        _C_FLT_PTR, _C_FLT_PTR, _C_U8_PTR, _C_FLT_PTR,
+        _C_FLT_PTR, _C_FLT_PTR, _C_FLT_PTR, _C_FLT_PTR, ctypes.c_int,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, _C_FLT_PTR, _C_U8_PTR,
+    ]
+    lib.c3d8_level0_up_f32.argtypes = [
+        ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        _C_FLT_PTR, _C_FLT_PTR, _C_U8_PTR, _C_FLT_PTR,
+        _C_FLT_PTR, _C_FLT_PTR, _C_FLT_PTR, _C_FLT_PTR, ctypes.c_int,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, _C_FLT_PTR,
+    ]
+    lib.c3d8_bsr3_down_f32.argtypes = [
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        _C_I32_PTR, _C_I32_PTR, _C_FLT_PTR, _C_U8_PTR, _C_FLT_PTR,
+        _C_FLT_PTR, _C_FLT_PTR, _C_FLT_PTR, _C_FLT_PTR, ctypes.c_int,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, _C_FLT_PTR, _C_U8_PTR,
+    ]
+    lib.c3d8_bsr3_up_f32.argtypes = [
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        _C_I32_PTR, _C_I32_PTR, _C_FLT_PTR, _C_U8_PTR, _C_FLT_PTR,
+        _C_FLT_PTR, _C_FLT_PTR, _C_FLT_PTR, _C_FLT_PTR, ctypes.c_int,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, _C_FLT_PTR,
+    ]
+    lib.c3d8_f64_to_f32_scaled.argtypes = [ctypes.c_int, ctypes.c_double, _C_DBL_PTR, _C_FLT_PTR]
+    lib.c3d8_f32_to_f64_scaled.argtypes = [ctypes.c_int, ctypes.c_double, _C_FLT_PTR, _C_DBL_PTR]
+    lib.c3d8_pcg_pr_dots.argtypes = [
+        ctypes.c_int, _C_DBL_PTR, _C_DBL_PTR, _C_DBL_PTR, _C_DBL_PTR, _C_DBL_PTR,
+    ]
 
     _LIB_CACHE = lib
     return lib
@@ -255,6 +285,10 @@ def _compile_and_load_lib() -> ctypes.CDLL | None:
 
 def _dptr(arr: np.ndarray):
     return arr.ctypes.data_as(_C_DBL_PTR)
+
+
+def _fptr(arr: np.ndarray):
+    return arr.ctypes.data_as(_C_FLT_PTR)
 
 
 def _u8ptr(arr: np.ndarray):
@@ -304,6 +338,14 @@ class _MGLevel:
     bc_mask: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, bool] | None = None  # cached with_bcs indices
     lmax_bound: float = 3.5
     cheb_omegas: np.ndarray | None = None
+    d_inv_f32: np.ndarray | None = None
+    b_buf_f32: np.ndarray | None = None
+    x_buf_f32: np.ndarray | None = None
+    r_buf_f32: np.ndarray | None = None
+    e_elem_f32: np.ndarray | None = None
+    bsr_data_f32: np.ndarray | None = None
+    ke_wh8_f32: np.ndarray | None = None
+    cheb_omegas_f32: np.ndarray | None = None
 
 
 def _elem_lmax_bound(ke_unit: np.ndarray) -> float:
@@ -382,6 +424,9 @@ class MGCGSolver:
                         b_buf=np.zeros(cur.n_dof, dtype=np.float64),
                         x_buf=np.zeros(cur.n_dof, dtype=np.float64),
                         r_buf=np.zeros(cur.n_dof, dtype=np.float64),
+                        b_buf_f32=np.zeros(cur.n_dof, dtype=np.float32),
+                        x_buf_f32=np.zeros(cur.n_dof, dtype=np.float32),
+                        r_buf_f32=np.zeros(cur.n_dof, dtype=np.float32),
                     )
                 )
                 break
@@ -397,6 +442,10 @@ class MGCGSolver:
                     b_buf=np.zeros(cur.n_dof, dtype=np.float64),
                     x_buf=np.zeros(cur.n_dof, dtype=np.float64),
                     r_buf=np.zeros(cur.n_dof, dtype=np.float64),
+                    d_inv_f32=np.zeros(9 * cur.n_nodes, dtype=np.float32),
+                    b_buf_f32=np.zeros(cur.n_dof, dtype=np.float32),
+                    x_buf_f32=np.zeros(cur.n_dof, dtype=np.float32),
+                    r_buf_f32=np.zeros(cur.n_dof, dtype=np.float32),
                 )
             )
             fine_dims = (cur.nx, cur.ny, cur.nz)
@@ -424,8 +473,11 @@ class MGCGSolver:
             else:
                 l0.lmax_bound = _elem_lmax_bound(l0.ke_unit)
                 l0.cheb_omegas = _cheb_omegas(l0.lmax_bound, self._cheb_ratio, self._cheb_deg)
+            l0.cheb_omegas_f32 = np.ascontiguousarray(l0.cheb_omegas, dtype=np.float32)
             l0.ke_wh8 = np.empty(72, dtype=np.float64)
             self.lib.c3d8_ke_to_wh8(_dptr(l0.ke_unit), _dptr(l0.ke_wh8))
+            l0.ke_wh8_f32 = np.ascontiguousarray(l0.ke_wh8, dtype=np.float32)
+            l0.e_elem_f32 = np.empty(l0.grid.n_elem, dtype=np.float32)
             self._blocks = galerkin.child_blocks(l0.ke_unit, l0.stride_to_next)
             dofs = l1.grid.elem_dofs
             self._l1_rows = np.repeat(dofs, 24, axis=1).ravel()
@@ -441,6 +493,7 @@ class MGCGSolver:
             self._u_buf = np.zeros(ndof0, dtype=np.float64)
             self._r_buf = np.zeros(ndof0, dtype=np.float64)
             self._z_buf = np.zeros(ndof0, dtype=np.float64)
+            self._z_prev_buf = np.zeros(ndof0, dtype=np.float64)
             self._p_buf = np.zeros(ndof0, dtype=np.float64)
             self._Ap_buf = np.zeros(ndof0, dtype=np.float64)
 
@@ -474,6 +527,8 @@ class MGCGSolver:
             g0.nx, g0.ny, g0.nz,
             _dptr(l0.ke_unit), _dptr(e0), _u8ptr(l0.free_mask), _dptr(l0.d_inv),
         )
+        np.copyto(l0.e_elem_f32, e0, casting="unsafe")
+        np.copyto(l0.d_inv_f32, l0.d_inv, casting="unsafe")
         K = galerkin.level1_matrix(
             e0, (g0.nx, g0.ny, g0.nz), l0.stride_to_next, self._blocks,
             self._l1_rows, self._l1_cols, self.levels[1].grid.n_dof,
@@ -505,6 +560,7 @@ class MGCGSolver:
                 lvl.bsr_csr_indptr = K_bc_csr.indptr
                 lvl.bsr_csr_indices = K_bc_csr.indices
                 lvl.bsr_data = np.zeros(raw_map.size, dtype=np.float64)
+                lvl.bsr_data_f32 = np.zeros(raw_map.size, dtype=np.float32)
                 lvl.bsr_csr_all_valid = bool(np.all(raw_map >= 0))
                 if lvl.bsr_csr_all_valid:
                     lvl.bsr_dst_idx = None
@@ -550,6 +606,12 @@ class MGCGSolver:
                 b_est = max(2.0, 1.08 * mu)
                 lvl.lmax_bound = b_est
                 lvl.cheb_omegas = _cheb_omegas(b_est, self._cheb_ratio, self._cheb_deg)
+            np.copyto(lvl.bsr_data_f32, lvl.bsr_data, casting="unsafe")
+            np.copyto(lvl.d_inv_f32, lvl.d_inv, casting="unsafe")
+            if lvl.cheb_omegas_f32 is None or lvl.cheb_omegas_f32.size != lvl.cheb_omegas.size:
+                lvl.cheb_omegas_f32 = np.ascontiguousarray(lvl.cheb_omegas, dtype=np.float32)
+            else:
+                np.copyto(lvl.cheb_omegas_f32, lvl.cheb_omegas, casting="unsafe")
             K = (lvl.PT @ K @ lvl.P).tocsr()
 
     def _v_cycle_sparse(self, lvl_idx: int, b: np.ndarray, x: np.ndarray) -> None:
@@ -653,6 +715,69 @@ class MGCGSolver:
             sx, sy, sz, _dptr(nxt.x_buf),
         )
 
+    def _v_cycle_f32_level(self, lvl_idx: int) -> None:
+        lvl = self.levels[lvl_idx]
+        if lvl.stride_to_next is None:
+            np.copyto(lvl.b_buf, lvl.b_buf_f32, casting="unsafe")
+            lvl.x_buf[:] = lvl.coarse_lu.solve(lvl.b_buf)
+            lvl.x_buf[lvl.free_mask == 0] = 0.0
+            np.copyto(lvl.x_buf_f32, lvl.x_buf, casting="unsafe")
+            return
+
+        g = lvl.grid
+        sx, sy, sz = lvl.stride_to_next
+        nxt = self.levels[lvl_idx + 1]
+        omegas_f32 = lvl.cheb_omegas_f32
+        n_smooth = int(omegas_f32.size)
+        fmask_p = _u8ptr(lvl.free_mask)
+        dinv_p = _fptr(lvl.d_inv_f32)
+        b_p = _fptr(lvl.b_buf_f32)
+        x_p = _fptr(lvl.x_buf_f32)
+        r_p = _fptr(lvl.r_buf_f32)
+        w_p = _fptr(omegas_f32)
+
+        if lvl_idx == 0:
+            wh8_p = _fptr(lvl.ke_wh8_f32)
+            e_p = _fptr(lvl.e_elem_f32)
+            self.lib.c3d8_level0_down_f32(
+                g.nx, g.ny, g.nz, wh8_p, e_p, fmask_p, dinv_p,
+                b_p, x_p, r_p, w_p, n_smooth,
+                sx, sy, sz, _fptr(nxt.b_buf_f32), _u8ptr(nxt.free_mask),
+            )
+            self._v_cycle_f32_level(1)
+            self.lib.c3d8_level0_up_f32(
+                g.nx, g.ny, g.nz, wh8_p, e_p, fmask_p, dinv_p,
+                b_p, x_p, r_p, w_p, n_smooth,
+                sx, sy, sz, _fptr(nxt.x_buf_f32),
+            )
+            return
+
+        indptr_p = _i32ptr(lvl.bsr_indptr)
+        indices_p = _i32ptr(lvl.bsr_indices)
+        data_p = _fptr(lvl.bsr_data_f32)
+        self.lib.c3d8_bsr3_down_f32(
+            g.n_nodes, g.nx, g.ny, g.nz,
+            indptr_p, indices_p, data_p, fmask_p, dinv_p,
+            b_p, x_p, r_p, w_p, n_smooth,
+            sx, sy, sz, _fptr(nxt.b_buf_f32), _u8ptr(nxt.free_mask),
+        )
+        self._v_cycle_f32_level(lvl_idx + 1)
+        self.lib.c3d8_bsr3_up_f32(
+            g.n_nodes, g.nx, g.ny, g.nz,
+            indptr_p, indices_p, data_p, fmask_p, dinv_p,
+            b_p, x_p, r_p, w_p, n_smooth,
+            sx, sy, sz, _fptr(nxt.x_buf_f32),
+        )
+
+    def _apply_vcycle_f32(self, r_f64: np.ndarray, z_f64: np.ndarray, r_norm: float) -> None:
+        l0 = self.levels[0]
+        ndof = l0.grid.n_dof
+        scale = r_norm if r_norm > 0.0 else 1.0
+        inv_scale = 1.0 / scale
+        self.lib.c3d8_f64_to_f32_scaled(ndof, inv_scale, _dptr(r_f64), _fptr(l0.b_buf_f32))
+        self._v_cycle_f32_level(0)
+        self.lib.c3d8_f32_to_f64_scaled(ndof, scale, _fptr(l0.x_buf_f32), _dptr(z_f64))
+
     def matvec(self, x: np.ndarray, y: np.ndarray) -> None:
         lvl0 = self.levels[0]
         g = lvl0.grid
@@ -700,11 +825,23 @@ class MGCGSolver:
 
         self.lib.c3d8_matvec(g0.nx, g0.ny, g0.nz, wh8_p, e_p, _dptr(u), _dptr(Ap), fmask_p)
         r_norm2 = self.lib.c3d8_sub_norm2(ndof, _dptr(b), _dptr(Ap), _dptr(r))
-        rel = math.sqrt(r_norm2) / b_norm
+        r_norm = math.sqrt(r_norm2)
+        rel = r_norm / b_norm
         if rel <= rtol:
             return u.copy(), 0, rel
 
-        self._v_cycle(0, r, z)
+        use_f32 = (
+            os.environ.get("HEPHAESTUS_MGCG_FP64_VCYCLE") != "1"
+            and os.environ.get("HEPHAESTUS_MGCG_PY_SPARSE") != "1"
+        )
+        z_prev = self._z_prev_buf
+        if use_f32:
+            self._apply_vcycle_f32(r, z, r_norm)
+            rz_new_c = ctypes.c_double(0.0)
+            r_dz_c = ctypes.c_double(0.0)
+        else:
+            self._v_cycle(0, r, z)
+
         np.copyto(p, z)
         rz = self.lib.c3d8_dot(ndof, _dptr(r), _dptr(z))
         if not math.isfinite(rz) or rz <= 0.0:
@@ -727,12 +864,26 @@ class MGCGSolver:
                 true_rel = math.sqrt(true_norm2) / b_norm
                 if true_rel <= max(1e-5, 5.0 * rtol):
                     return u.copy(), it, true_rel
+                r_norm2 = true_norm2
 
-            self._v_cycle(0, r, z)
-            rz_new = self.lib.c3d8_dot(ndof, _dptr(r), _dptr(z))
-            if not math.isfinite(rz_new) or rz_new <= 0.0:
-                return None
-            beta = rz_new / rz
+            if use_f32:
+                z, z_prev = z_prev, z
+                self._apply_vcycle_f32(r, z, math.sqrt(r_norm2))
+                self.lib.c3d8_pcg_pr_dots(
+                    ndof, _dptr(r), _dptr(z), _dptr(z_prev),
+                    ctypes.byref(rz_new_c), ctypes.byref(r_dz_c),
+                )
+                rz_new = rz_new_c.value
+                if not math.isfinite(rz_new) or rz_new <= 0.0:
+                    return None
+                beta = max(0.0, r_dz_c.value / rz)
+            else:
+                self._v_cycle(0, r, z)
+                rz_new = self.lib.c3d8_dot(ndof, _dptr(r), _dptr(z))
+                if not math.isfinite(rz_new) or rz_new <= 0.0:
+                    return None
+                beta = rz_new / rz
+
             self.lib.c3d8_pcg_xpby(ndof, beta, _dptr(z), _dptr(p))
             rz = rz_new
 
