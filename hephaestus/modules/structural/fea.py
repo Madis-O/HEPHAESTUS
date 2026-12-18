@@ -252,31 +252,58 @@ class FEASolver:
                 mg.prepare(E_elem)
                 mg_results: list[FEAResult] = []
                 mg_ok = True
-                for k, f in enumerate(load_vectors):
-                    t_k = time.perf_counter() if k > 0 else t_all
-                    u0 = None if u0_list is None else u0_list[k]
-                    out = mg.solve_one(f, u0=u0, rtol=rtol)
-                    if out is None:
+                if len(load_vectors) >= 2:
+                    t_b0 = time.perf_counter()
+                    batch_out = mg.solve_batch(load_vectors, u0_list=u0_list, rtol=rtol)
+                    dt_batch = time.perf_counter() - t_b0
+                    if batch_out is None:
                         mg_ok = False
-                        break
-                    u, _, rel_res = out
-                    if np.any(~np.isfinite(u)):
-                        mg_ok = False
-                        break
-                    elem_ce = mg.elem_ce(u)
-                    comp = float(np.dot(f, u))
-                    if not np.isfinite(comp) or (require_positive_compliance and comp <= 0.0):
-                        raise SolverError(f"bogus compliance={comp!r} on load {k}")
-                    mg_results.append(
-                        FEAResult(
-                            u=u,
-                            compliance=comp,
-                            elem_ce=elem_ce,
-                            solver_used="mgcg(c99+omp)",
-                            solve_time_s=time.perf_counter() - t_k,
-                            rel_residual=rel_res,
+                    else:
+                        per_load_s = dt_batch / len(load_vectors)
+                        for k, (f, (u, _, rel_res)) in enumerate(zip(load_vectors, batch_out)):
+                            if np.any(~np.isfinite(u)):
+                                mg_ok = False
+                                break
+                            elem_ce = mg.elem_ce(u)
+                            comp = float(np.dot(f, u))
+                            if not np.isfinite(comp) or (require_positive_compliance and comp <= 0.0):
+                                raise SolverError(f"bogus compliance={comp!r} on load {k}")
+                            mg_results.append(
+                                FEAResult(
+                                    u=u,
+                                    compliance=comp,
+                                    elem_ce=elem_ce,
+                                    solver_used="mgcg(c99+omp)",
+                                    solve_time_s=per_load_s,
+                                    rel_residual=rel_res,
+                                )
+                            )
+                else:
+                    for k, f in enumerate(load_vectors):
+                        t_k = time.perf_counter() if k > 0 else t_all
+                        u0 = None if u0_list is None else u0_list[k]
+                        out = mg.solve_one(f, u0=u0, rtol=rtol)
+                        if out is None:
+                            mg_ok = False
+                            break
+                        u, _, rel_res = out
+                        if np.any(~np.isfinite(u)):
+                            mg_ok = False
+                            break
+                        elem_ce = mg.elem_ce(u)
+                        comp = float(np.dot(f, u))
+                        if not np.isfinite(comp) or (require_positive_compliance and comp <= 0.0):
+                            raise SolverError(f"bogus compliance={comp!r} on load {k}")
+                        mg_results.append(
+                            FEAResult(
+                                u=u,
+                                compliance=comp,
+                                elem_ce=elem_ce,
+                                solver_used="mgcg(c99+omp)",
+                                solve_time_s=time.perf_counter() - t_k,
+                                rel_residual=rel_res,
+                            )
                         )
-                    )
                 if mg_ok:
                     return mg_results
             if solver == "mgcg":

@@ -278,6 +278,56 @@ def _compile_and_load_lib() -> ctypes.CDLL | None:
     lib.c3d8_pcg_pr_dots.argtypes = [
         ctypes.c_int, _C_DBL_PTR, _C_DBL_PTR, _C_DBL_PTR, _C_DBL_PTR, _C_DBL_PTR,
     ]
+    lib.c3d8_matvec_batch_f64.argtypes = [
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        _C_DBL_PTR, _C_DBL_PTR, _C_DBL_PTR, _C_DBL_PTR, _C_U8_PTR, _C_U8_PTR,
+    ]
+    lib.c3d8_level0_down_batch_f32.argtypes = [
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        _C_FLT_PTR, _C_FLT_PTR, _C_U8_PTR, _C_FLT_PTR,
+        _C_FLT_PTR, _C_FLT_PTR, _C_FLT_PTR, _C_FLT_PTR, ctypes.c_int,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, _C_FLT_PTR, _C_U8_PTR, _C_U8_PTR,
+    ]
+    lib.c3d8_level0_up_batch_f32.argtypes = [
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        _C_FLT_PTR, _C_FLT_PTR, _C_U8_PTR, _C_FLT_PTR,
+        _C_FLT_PTR, _C_FLT_PTR, _C_FLT_PTR, _C_FLT_PTR, ctypes.c_int,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, _C_FLT_PTR, _C_U8_PTR,
+    ]
+    lib.c3d8_bsr3_down_batch_f32.argtypes = [
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        _C_I32_PTR, _C_I32_PTR, _C_FLT_PTR, _C_U8_PTR, _C_FLT_PTR,
+        _C_FLT_PTR, _C_FLT_PTR, _C_FLT_PTR, _C_FLT_PTR, ctypes.c_int,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, _C_FLT_PTR, _C_U8_PTR, _C_U8_PTR,
+    ]
+    lib.c3d8_bsr3_up_batch_f32.argtypes = [
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        _C_I32_PTR, _C_I32_PTR, _C_FLT_PTR, _C_U8_PTR, _C_FLT_PTR,
+        _C_FLT_PTR, _C_FLT_PTR, _C_FLT_PTR, _C_FLT_PTR, ctypes.c_int,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, _C_FLT_PTR, _C_U8_PTR,
+    ]
+    lib.c3d8_batch_sub_norm2_f64.argtypes = [
+        ctypes.c_int, ctypes.c_int, _C_DBL_PTR, _C_DBL_PTR, _C_DBL_PTR, _C_U8_PTR, _C_DBL_PTR,
+    ]
+    lib.c3d8_batch_dots_f64.argtypes = [
+        ctypes.c_int, ctypes.c_int, _C_DBL_PTR, _C_DBL_PTR, _C_U8_PTR, _C_DBL_PTR,
+    ]
+    lib.c3d8_batch_pr_dots_f64.argtypes = [
+        ctypes.c_int, ctypes.c_int, _C_DBL_PTR, _C_DBL_PTR, _C_DBL_PTR, _C_U8_PTR, _C_DBL_PTR, _C_DBL_PTR,
+    ]
+    lib.c3d8_batch_axpy_norm2_f64.argtypes = [
+        ctypes.c_int, ctypes.c_int, _C_DBL_PTR, _C_DBL_PTR, _C_DBL_PTR, _C_DBL_PTR, _C_DBL_PTR,
+        _C_U8_PTR, _C_DBL_PTR,
+    ]
+    lib.c3d8_batch_xpby_f64.argtypes = [
+        ctypes.c_int, ctypes.c_int, _C_DBL_PTR, _C_DBL_PTR, _C_DBL_PTR, _C_U8_PTR,
+    ]
+    lib.c3d8_batch_f64_to_f32_scaled.argtypes = [
+        ctypes.c_int, ctypes.c_int, _C_DBL_PTR, _C_DBL_PTR, _C_FLT_PTR, _C_U8_PTR,
+    ]
+    lib.c3d8_batch_f32_to_f64_scaled.argtypes = [
+        ctypes.c_int, ctypes.c_int, _C_DBL_PTR, _C_FLT_PTR, _C_DBL_PTR, _C_U8_PTR,
+    ]
 
     _LIB_CACHE = lib
     return lib
@@ -496,6 +546,7 @@ class MGCGSolver:
             self._z_prev_buf = np.zeros(ndof0, dtype=np.float64)
             self._p_buf = np.zeros(ndof0, dtype=np.float64)
             self._Ap_buf = np.zeros(ndof0, dtype=np.float64)
+            self._batch_cache: dict[int, tuple] = {}
 
     @staticmethod
     def _coarsen_fixed(fine_free: np.ndarray, fine_dims: tuple[int, int, int], stride: tuple[int, int, int]) -> np.ndarray:
@@ -888,3 +939,287 @@ class MGCGSolver:
             rz = rz_new
 
         return None
+
+    def _get_batch_bufs(self, k: int) -> tuple:
+        cached = self._batch_cache.get(k)
+        if cached is not None:
+            return cached
+        ndof0 = self.levels[0].grid.n_dof
+        outer = tuple(np.zeros(k * ndof0, dtype=np.float64) for _ in range(7))  # b, u, r, z, z_prev, p, Ap
+        lvl_bufs = [
+            (
+                np.zeros(k * lvl.grid.n_dof, dtype=np.float32),
+                np.zeros(k * lvl.grid.n_dof, dtype=np.float32),
+                np.zeros(k * lvl.grid.n_dof, dtype=np.float32),
+            )
+            for lvl in self.levels
+        ]
+        scalars = tuple(np.zeros(k, dtype=np.float64) for _ in range(6))  # b_norm, r_norm2, rz, rz_new, r_dz, pAp
+        scalars2 = tuple(np.zeros(k, dtype=np.float64) for _ in range(4))  # alpha, beta, scales, inv_scales
+        masks = (np.ones(k, dtype=np.uint8), np.zeros(k, dtype=np.uint8))  # active_k, check_k
+        entry = (outer, lvl_bufs, scalars, scalars2, masks)
+        self._batch_cache[k] = entry
+        return entry
+
+    def _v_cycle_batch_f32_level(self, lvl_idx: int, k: int, lvl_bufs: list, active_k: np.ndarray) -> None:
+        lvl = self.levels[lvl_idx]
+        b_f32, x_f32, r_f32 = lvl_bufs[lvl_idx]
+        if lvl.stride_to_next is None:
+            n_nodes_c = lvl.grid.n_nodes
+            n_dof_c = lvl.grid.n_dof
+            rhs_all = np.ascontiguousarray(
+                b_f32.reshape(n_nodes_c, k, 3).transpose(0, 2, 1).reshape(n_dof_c, k),
+                dtype=np.float64,
+            )
+            act_idx = np.flatnonzero(active_k)
+            x_all = np.zeros((n_dof_c, k), dtype=np.float64)
+            if act_idx.size == 1:
+                col = int(act_idx[0])
+                x_all[:, col] = lvl.coarse_lu.solve(np.ascontiguousarray(rhs_all[:, col]))
+            elif act_idx.size > 1:
+                x_all[:, act_idx] = lvl.coarse_lu.solve(np.ascontiguousarray(rhs_all[:, act_idx]))
+            x_all[lvl.free_mask == 0, :] = 0.0
+            np.copyto(
+                x_f32.reshape(n_nodes_c, k, 3),
+                x_all.reshape(n_nodes_c, 3, k).transpose(0, 2, 1),
+                casting="unsafe",
+            )
+            return
+
+        g = lvl.grid
+        sx, sy, sz = lvl.stride_to_next
+        nxt = self.levels[lvl_idx + 1]
+        nxt_b_f32, nxt_x_f32, _ = lvl_bufs[lvl_idx + 1]
+        omegas_f32 = lvl.cheb_omegas_f32
+        n_smooth = int(omegas_f32.size)
+        fmask_p = _u8ptr(lvl.free_mask)
+        dinv_p = _fptr(lvl.d_inv_f32)
+        b_p = _fptr(b_f32)
+        x_p = _fptr(x_f32)
+        r_p = _fptr(r_f32)
+        w_p = _fptr(omegas_f32)
+        act_p = _u8ptr(active_k)
+
+        if lvl_idx == 0:
+            wh8_p = _fptr(lvl.ke_wh8_f32)
+            e_p = _fptr(lvl.e_elem_f32)
+            self.lib.c3d8_level0_down_batch_f32(
+                g.nx, g.ny, g.nz, k, wh8_p, e_p, fmask_p, dinv_p,
+                b_p, x_p, r_p, w_p, n_smooth,
+                sx, sy, sz, _fptr(nxt_b_f32), _u8ptr(nxt.free_mask), act_p,
+            )
+            self._v_cycle_batch_f32_level(1, k, lvl_bufs, active_k)
+            self.lib.c3d8_level0_up_batch_f32(
+                g.nx, g.ny, g.nz, k, wh8_p, e_p, fmask_p, dinv_p,
+                b_p, x_p, r_p, w_p, n_smooth,
+                sx, sy, sz, _fptr(nxt_x_f32), act_p,
+            )
+            return
+
+        indptr_p = _i32ptr(lvl.bsr_indptr)
+        indices_p = _i32ptr(lvl.bsr_indices)
+        data_p = _fptr(lvl.bsr_data_f32)
+        self.lib.c3d8_bsr3_down_batch_f32(
+            g.n_nodes, g.nx, g.ny, g.nz, k,
+            indptr_p, indices_p, data_p, fmask_p, dinv_p,
+            b_p, x_p, r_p, w_p, n_smooth,
+            sx, sy, sz, _fptr(nxt_b_f32), _u8ptr(nxt.free_mask), act_p,
+        )
+        self._v_cycle_batch_f32_level(lvl_idx + 1, k, lvl_bufs, active_k)
+        self.lib.c3d8_bsr3_up_batch_f32(
+            g.n_nodes, g.nx, g.ny, g.nz, k,
+            indptr_p, indices_p, data_p, fmask_p, dinv_p,
+            b_p, x_p, r_p, w_p, n_smooth,
+            sx, sy, sz, _fptr(nxt_x_f32), act_p,
+        )
+
+    def _apply_vcycle_batch_f32(
+        self, k: int, r_f64: np.ndarray, z_f64: np.ndarray, r_norm2: np.ndarray,
+        scales: np.ndarray, inv_scales: np.ndarray, lvl_bufs: list, active_k: np.ndarray,
+    ) -> None:
+        n_nodes0 = self.levels[0].grid.n_nodes
+        l0_b_f32, l0_x_f32, _ = lvl_bufs[0]
+        for idx in range(k):
+            if active_k[idx]:
+                s = math.sqrt(max(float(r_norm2[idx]), 0.0))
+                if s <= 0.0:
+                    s = 1.0
+                scales[idx] = s
+                inv_scales[idx] = 1.0 / s
+            else:
+                scales[idx] = 1.0
+                inv_scales[idx] = 1.0
+        self.lib.c3d8_batch_f64_to_f32_scaled(
+            n_nodes0, k, _dptr(inv_scales), _dptr(r_f64), _fptr(l0_b_f32), _u8ptr(active_k),
+        )
+        self._v_cycle_batch_f32_level(0, k, lvl_bufs, active_k)
+        self.lib.c3d8_batch_f32_to_f64_scaled(
+            n_nodes0, k, _dptr(scales), _fptr(l0_x_f32), _dptr(z_f64), _u8ptr(active_k),
+        )
+
+    def _solve_chunk_batch(
+        self,
+        f_chunk: list[np.ndarray],
+        u0_chunk: list[np.ndarray | None] | None,
+        rtol: float,
+        maxiter: int,
+    ) -> list[tuple[np.ndarray, int, float]] | None:
+        k = len(f_chunk)
+        if k == 1:
+            u0 = None if u0_chunk is None else u0_chunk[0]
+            res = self.solve_one(f_chunk[0], u0=u0, rtol=rtol, maxiter=maxiter)
+            return None if res is None else [res]
+
+        lvl0 = self.levels[0]
+        g0 = lvl0.grid
+        n_nodes0 = g0.n_nodes
+        wh8_p = _dptr(lvl0.ke_wh8)
+        e_p = _dptr(lvl0.e_elem)
+        fmask_p = _u8ptr(lvl0.free_mask)
+        fmask_3d = lvl0.free_mask.reshape(n_nodes0, 3)
+
+        (b, u, r, z, z_prev, p, Ap), lvl_bufs, scalars, scalars2, (active_k, check_k) = self._get_batch_bufs(k)
+        b_norm, r_norm2, rz, rz_new, r_dz, pAp = scalars
+        alpha, beta, scales, inv_scales = scalars2
+
+        b_view = b.reshape(n_nodes0, k, 3)
+        u_view = u.reshape(n_nodes0, k, 3)
+        for idx, fk in enumerate(f_chunk):
+            fk_c = np.ascontiguousarray(fk, dtype=np.float64).reshape(n_nodes0, 3)
+            np.copyto(b_view[:, idx, :], fk_c)
+        b_view *= fmask_3d[:, None, :]
+
+        for idx in range(k):
+            bn = float(np.linalg.norm(b_view[:, idx, :]))
+            if bn == 0.0:
+                return None
+            b_norm[idx] = bn
+
+        if u0_chunk is not None:
+            any_u0 = False
+            for idx, u0_k in enumerate(u0_chunk):
+                if u0_k is not None:
+                    any_u0 = True
+                    np.copyto(u_view[:, idx, :], np.ascontiguousarray(u0_k, dtype=np.float64).reshape(n_nodes0, 3))
+                else:
+                    u_view[:, idx, :].fill(0.0)
+            if any_u0:
+                u_view *= fmask_3d[:, None, :]
+        else:
+            u.fill(0.0)
+
+        active_k.fill(1)
+        act_p = _u8ptr(active_k)
+        chk_p = _u8ptr(check_k)
+
+        self.lib.c3d8_matvec_batch_f64(g0.nx, g0.ny, g0.nz, k, wh8_p, e_p, _dptr(u), _dptr(Ap), fmask_p, act_p)
+        self.lib.c3d8_batch_sub_norm2_f64(n_nodes0, k, _dptr(b), _dptr(Ap), _dptr(r), act_p, _dptr(r_norm2))
+
+        results: list[tuple[np.ndarray, int, float] | None] = [None] * k
+        tol_abs2 = (rtol * b_norm) ** 2
+        for idx in range(k):
+            rel = math.sqrt(float(r_norm2[idx])) / float(b_norm[idx])
+            if rel <= rtol:
+                u_k = np.ascontiguousarray(u_view[:, idx, :].reshape(-1))
+                results[idx] = (u_k, 0, rel)
+                active_k[idx] = 0
+
+        if not np.any(active_k):
+            return [res for res in results if res is not None]
+
+        self._apply_vcycle_batch_f32(k, r, z, r_norm2, scales, inv_scales, lvl_bufs, active_k)
+        np.copyto(p, z)
+        self.lib.c3d8_batch_dots_f64(n_nodes0, k, _dptr(r), _dptr(z), act_p, _dptr(rz))
+        for idx in range(k):
+            if active_k[idx] and (not math.isfinite(float(rz[idx])) or rz[idx] <= 0.0):
+                return None
+
+        true_thresh = max(1e-5, 5.0 * rtol)
+        for it in range(1, maxiter + 1):
+            self.lib.c3d8_matvec_batch_f64(g0.nx, g0.ny, g0.nz, k, wh8_p, e_p, _dptr(p), _dptr(Ap), fmask_p, act_p)
+            self.lib.c3d8_batch_dots_f64(n_nodes0, k, _dptr(p), _dptr(Ap), act_p, _dptr(pAp))
+            for idx in range(k):
+                if active_k[idx]:
+                    pv = float(pAp[idx])
+                    if not math.isfinite(pv) or pv <= 0.0:
+                        return None
+                    alpha[idx] = rz[idx] / pv
+
+            self.lib.c3d8_batch_axpy_norm2_f64(
+                n_nodes0, k, _dptr(alpha), _dptr(p), _dptr(Ap), _dptr(u), _dptr(r), act_p, _dptr(r_norm2),
+            )
+
+            any_cand = False
+            check_k.fill(0)
+            for idx in range(k):
+                if active_k[idx] and r_norm2[idx] <= tol_abs2[idx]:
+                    check_k[idx] = 1
+                    any_cand = True
+
+            if any_cand:
+                self.lib.c3d8_matvec_batch_f64(g0.nx, g0.ny, g0.nz, k, wh8_p, e_p, _dptr(u), _dptr(Ap), fmask_p, chk_p)
+                self.lib.c3d8_batch_sub_norm2_f64(n_nodes0, k, _dptr(b), _dptr(Ap), _dptr(r), chk_p, _dptr(r_norm2))
+                for idx in range(k):
+                    if check_k[idx]:
+                        true_rel = math.sqrt(float(r_norm2[idx])) / float(b_norm[idx])
+                        if true_rel <= true_thresh:
+                            u_k = np.ascontiguousarray(u_view[:, idx, :].reshape(-1))
+                            results[idx] = (u_k, it, true_rel)
+                            active_k[idx] = 0
+                if not np.any(active_k):
+                    return [res for res in results if res is not None]
+
+            z, z_prev = z_prev, z
+            self._apply_vcycle_batch_f32(k, r, z, r_norm2, scales, inv_scales, lvl_bufs, active_k)
+            self.lib.c3d8_batch_pr_dots_f64(
+                n_nodes0, k, _dptr(r), _dptr(z), _dptr(z_prev), act_p, _dptr(rz_new), _dptr(r_dz),
+            )
+            for idx in range(k):
+                if active_k[idx]:
+                    rzn = float(rz_new[idx])
+                    if not math.isfinite(rzn) or rzn <= 0.0:
+                        return None
+                    beta[idx] = max(0.0, float(r_dz[idx]) / float(rz[idx]))
+                    rz[idx] = rzn
+
+            self.lib.c3d8_batch_xpby_f64(n_nodes0, k, _dptr(beta), _dptr(z), _dptr(p), act_p)
+
+        return None
+
+    def solve_batch(
+        self,
+        f_list: list[np.ndarray] | tuple[np.ndarray, ...],
+        u0_list: list[np.ndarray | None] | None = None,
+        rtol: float = 1e-6,
+        maxiter: int = 250,
+    ) -> list[tuple[np.ndarray, int, float]] | None:
+        """Solve multiple RHS load vectors simultaneously in chunks of <= 8 via batched C99/OpenMP MGCG."""
+        n_rhs = len(f_list)
+        if n_rhs == 0:
+            return []
+        use_batch = (
+            n_rhs >= 2
+            and os.environ.get("HEPHAESTUS_MGCG_FP64_VCYCLE") != "1"
+            and os.environ.get("HEPHAESTUS_MGCG_PY_SPARSE") != "1"
+            and os.environ.get("HEPHAESTUS_MGCG_NO_BATCH") != "1"
+        )
+        if not use_batch:
+            out: list[tuple[np.ndarray, int, float]] = []
+            for idx, fk in enumerate(f_list):
+                u0 = None if u0_list is None else u0_list[idx]
+                res = self.solve_one(fk, u0=u0, rtol=rtol, maxiter=maxiter)
+                if res is None:
+                    return None
+                out.append(res)
+            return out
+
+        out_all: list[tuple[np.ndarray, int, float]] = []
+        for start in range(0, n_rhs, 8):
+            end = min(start + 8, n_rhs)
+            f_chunk = list(f_list[start:end])
+            u0_chunk = None if u0_list is None else list(u0_list[start:end])
+            chunk_res = self._solve_chunk_batch(f_chunk, u0_chunk, rtol=rtol, maxiter=maxiter)
+            if chunk_res is None:
+                return None
+            out_all.extend(chunk_res)
+        return out_all
